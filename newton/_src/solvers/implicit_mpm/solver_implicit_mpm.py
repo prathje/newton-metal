@@ -28,7 +28,7 @@ from ...core.types import override
 from ...exceptions import NewtonDeprecationWarning
 from ...geometry.particle_surface import ParticleSurface
 from ...sim import ModelFlags, StateFlags
-from ...utils.device import is_capturing, supports_conditional_graphs
+from ...utils.device import is_capturing, is_metal, supports_conditional_graphs
 from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase
 from .density_measurement import (
@@ -2478,6 +2478,12 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
         model = self.model
+        if is_metal(model.device) and is_capturing(model.device):
+            raise RuntimeError(
+                "SolverImplicitMPM.step() cannot be graph-captured on Metal: without conditional graph "
+                "nodes its iterative solves check convergence on the host. Call step() outside graph "
+                "capture on Metal devices."
+            )
 
         with wp.ScopedDevice(model.device):
             last_step_data = self._last_step_data
