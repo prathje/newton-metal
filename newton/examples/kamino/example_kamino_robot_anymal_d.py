@@ -132,7 +132,7 @@ class Example:
 
     def capture(self):
         self.graph = None
-        if self.device.is_cuda and not wp.config.verify_cuda:
+        if newton.examples.supports_graph_capture(self.device) and not wp.config.verify_cuda:
             with wp.ScopedCapture() as capture:
                 self.simulate()
             self.graph = capture.graph
@@ -205,9 +205,9 @@ class Example:
         leg_q = joint_q[joint_q_start[:-1][joint_type == int(newton.JointType.REVOLUTE)]]
         max_leg_error = float(np.max(np.abs(leg_q)))
         assert max_leg_error < 0.15, f"Leg joints left the standing stance: max |q| = {max_leg_error:.3f} rad"
-        # Only check velocities on CUDA, where example tests run enough frames to settle.
+        # Only check velocities on GPUs, where example tests run enough frames to settle.
         # Short CPU smoke runs may still be falling when they finish.
-        if self.device.is_cuda:
+        if not self.device.is_cpu:
             # Relaxed from 0.1 - unified pipeline has residual velocities up to ~0.2
             newton.examples.test_body_state(
                 self.model,
