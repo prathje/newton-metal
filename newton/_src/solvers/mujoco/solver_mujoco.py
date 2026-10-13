@@ -44,7 +44,7 @@ from ...sim.contacts import GENERATION_SENTINEL as _GENERATION_SENTINEL
 from ...sim.graph_coloring import color_graph, plot_graph
 from ...utils import topological_sort, tree_joint_mask
 from ...utils.benchmark import event_scope
-from ...utils.device import is_capturing
+from ...utils.device import is_capturing, is_metal
 from ...utils.import_utils import string_to_warp
 from ..coupled.interface import CouplingEndpointKind, CouplingInterface
 from ..solver import SolverBase
@@ -9774,6 +9774,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 # MuJoCo Warp consumes only the compiled runtime policy. Keep
                 # the authoring policy on the CPU model for inspection and MJCF export.
                 self.mj_model.tree_sleep_policy[:] = sleep_policies
+
+            if is_metal(model.device):
+                # Metal graphs cannot record conditional nodes. Run the fixed
+                # iteration loops instead so steps can still be captured.
+                self.mjw_model.opt.graph_conditional = False
 
             # --- Create unified mappings: MuJoCo[world, entity] -> Newton[entity] ---
 
