@@ -17109,7 +17109,9 @@ class ModelBuilder:
 
             # ---------------------
             # Compute and compact texture SDF resources (shared table + per-shape index indirection)
-            is_gpu = current_device.is_cuda
+            # Texture SDFs need wp.Volume.allocate_by_tiles and wp.Texture3D,
+            # which only CUDA provides (Metal and CPU lack them).
+            supports_texture_sdf = current_device.is_cuda
 
             collidable_sdf_mask = (shape_flags_arr & (ShapeFlags.COLLIDE_SHAPES | ShapeFlags.COLLIDE_PARTICLES)) != 0
             hydro_collidable_mask = ((shape_flags_arr & ShapeFlags.HYDROELASTIC) != 0) & (
@@ -17134,11 +17136,11 @@ class ModelBuilder:
                 for idx in collidable_box_sdf_indices.tolist()
             )
             has_hydroelastic_shapes = bool(np.any(hydro_collidable_mask))
-            if (has_mesh_sdf or has_deferred_mesh_sdf or has_hydroelastic_shapes) and not is_gpu:
+            if (has_mesh_sdf or has_deferred_mesh_sdf or has_hydroelastic_shapes) and not supports_texture_sdf:
                 raise ValueError(
-                    "Building texture SDFs requires a CUDA-capable GPU device. "
-                    "The texture SDF build path uses wp.Volume.allocate_by_tiles "
-                    "and wp.Texture3D, which are CUDA-only."
+                    "Building texture SDFs requires a CUDA-capable GPU device "
+                    f"(got {current_device}). The texture SDF build path uses "
+                    "wp.Volume.allocate_by_tiles and wp.Texture3D, which are CUDA-only."
                 )
 
             from ..geometry.sdf_texture import (  # noqa: PLC0415
