@@ -69,6 +69,7 @@ from ..sim.shape_contact_pairs import (
     _shape_contact_pair_sums_per_shape,
 )
 from ..sim.state import State
+from ..utils.device import supports_streams
 
 # Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
 # option, which rejects some of them.
@@ -2576,7 +2577,7 @@ class CollisionPipeline:
                 else _SPLIT_GJK_MPR_FULL_PAIR_COUNT_THRESHOLD
             )
             split_gjk_mpr = (
-                device.is_cuda
+                supports_streams(device)
                 and has_generic_convex_pairs
                 and generic_convex_pair_work_estimate >= split_pair_count_threshold
             )

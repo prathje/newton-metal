@@ -15,6 +15,7 @@ import warp as wp
 from ..core.types import Vec3
 from ..exceptions import NewtonWarning
 from ..utils.deprecation import external_stacklevel, warn_deprecation
+from ..utils.device import is_metal
 from .inertia import compute_inertia_mesh
 from .types import (
     GeoType,
@@ -1075,6 +1076,10 @@ def _scan_scratch_size(capacity: int, device) -> int:
     """Return the ``int64`` scratch length :func:`scan_with_total` needs for ``capacity`` counts on ``device``."""
     if wp.get_device(device).is_cpu:
         return 1
+    if is_metal(device):
+        from .scan_metal import scan_scratch_size_metal  # noqa: PLC0415
+
+        return scan_scratch_size_metal(capacity)
     return _scan_tile_count(capacity) + 2
 
 
@@ -1263,6 +1268,12 @@ def scan_with_total(
             device=device,
             record_tape=False,
         )
+        return
+    if is_metal(device):
+        # No forward-progress guarantee between Metal threadgroups for the look-back spin.
+        from .scan_metal import scan_with_total_metal  # noqa: PLC0415
+
+        scan_with_total_metal(counts, prefix_sums, num_elements, total, scratch)
         return
     # Blocks loop over tiles, so a sparse scan of a large capacity launches no more than this.
     block_count = min(_scan_tile_count(capacity), wp.get_device(device).sm_count * SCAN_BLOCKS_PER_SM)
