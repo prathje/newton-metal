@@ -24,6 +24,7 @@ from newton._src.solvers.kamino._src.solvers.scc import SCCSolver
 from newton._src.solvers.kamino._src.solvers.scc.apgd import UnilateralAPGD
 from newton._src.solvers.kamino._src.solvers.scc.types import SCCConfigStruct, SCCStatus, convert_config_to_struct
 from newton._src.solvers.kamino.config import ConstrainedDynamicsConfig, SCCAPGDConfig, SCCSolverConfig
+from newton._src.utils.device import is_metal, supports_conditional_graphs
 from newton.solvers import SolverKamino
 from newton.tests.kamino import setup_test_output, setup_tests
 from newton.tests.kamino.test_kamino_solver_kamino_joint_friction import (
@@ -34,14 +35,20 @@ from newton.tests.kamino.test_kamino_solvers_scc import _build_five_box_stack
 from newton.tests.kamino.utils.extract import get_matrix_block
 from newton.tests.kamino.utils.make import make_containers, update_containers
 from newton.tests.kamino.utils.solver_configs import make_scc_dense_config, make_scc_sparse_config
-from newton.tests.unittest_utils import NewtonTestCase, requires
+from newton.tests.unittest_utils import NewtonTestCase, get_metal_test_devices, requires
 from newton.tests.utils import basics
 from newton.viewer import ViewerNull
 
 
 def _devices():
-    """Exercise CPU and the first CUDA device when available."""
-    return ["cpu"] + (["cuda:0"] if wp.is_cuda_available() else [])
+    """Exercise CPU, the first CUDA device, and Metal devices when available."""
+    return ["cpu"] + (["cuda:0"] if wp.is_cuda_available() else []) + [d.alias for d in get_metal_test_devices()]
+
+
+def _captures(device) -> bool:
+    """Return whether the tests capture APGD solves on ``device``."""
+    device = wp.get_device(device)
+    return device.is_cuda or (is_metal(device) and supports_conditional_graphs(device))
 
 
 def _problem(matrices, biases, families, friction, device, *, options=None, lower=None, upper=None, configs=None):
@@ -217,7 +224,7 @@ class TestSCCAPGD(NewtonTestCase):
 
                 solve()
                 graph = None
-                if solver.device.is_cuda:
+                if _captures(solver.device):
                     with wp.ScopedCapture(device=device) as capture:
                         solve()
                     graph = capture.graph
@@ -255,7 +262,7 @@ class TestSCCAPGD(NewtonTestCase):
                     device,
                 )
                 solver.solve(problem)
-                if solver.device.is_cuda:
+                if _captures(solver.device):
                     with wp.ScopedCapture(device=device) as capture:
                         solver.owner.data.solution.lambdas.zero_()
                         solver.owner.data.status.zero_()
@@ -298,7 +305,7 @@ class TestSCCAPGD(NewtonTestCase):
                     device,
                     configs=configs,
                 )
-                if solver.device.is_cuda:
+                if _captures(solver.device):
                     with wp.ScopedCapture(device=device) as capture:
                         solver.solve(problem)
                     wp.capture_launch(capture.graph)
@@ -333,7 +340,7 @@ class TestSCCAPGD(NewtonTestCase):
                     device,
                     configs=configs,
                 )
-                if solver.device.is_cuda:
+                if _captures(solver.device):
                     with wp.ScopedCapture(device=device) as capture:
                         solver.solve(problem)
                     wp.capture_launch(capture.graph)
@@ -375,7 +382,7 @@ class TestSCCAPGD(NewtonTestCase):
                     solver.solve(problem, block_iteration=1)
 
                 solve()
-                if solver.device.is_cuda:
+                if _captures(solver.device):
                     with wp.ScopedCapture(device=device) as capture:
                         solve()
                     wp.capture_launch(capture.graph)
@@ -551,7 +558,7 @@ class TestSCCAPGD(NewtonTestCase):
                     solver.solve(problem)
 
                 solve()
-                if solver.device.is_cuda:
+                if _captures(solver.device):
                     with wp.ScopedCapture(device=device) as capture:
                         solve()
                     wp.capture_launch(capture.graph)
@@ -589,7 +596,7 @@ class TestSCCAPGD(NewtonTestCase):
                 solve()
                 eager_status = solver.owner.data.status.numpy().copy()
                 graph = None
-                if solver.device.is_cuda:
+                if _captures(solver.device):
                     with wp.ScopedCapture(device=device) as capture:
                         solve()
                     graph = capture.graph
@@ -696,7 +703,7 @@ class TestSCCAPGD(NewtonTestCase):
 
                 solve()
                 graph = None
-                if solver.device.is_cuda:
+                if _captures(solver.device):
                     with wp.ScopedCapture(device=device) as capture:
                         solve()
                     graph = capture.graph
@@ -829,7 +836,7 @@ class TestSCCAPGD(NewtonTestCase):
                     self.assertEqual(solver._bilateral_solver.ordering, ordering)
                 solver.coldstart()
                 solver.solve(problem)
-                if solver.device.is_cuda:
+                if _captures(solver.device):
                     eager_velocity = solver.data.solution.v_plus.numpy()
                     with wp.ScopedCapture(device=device) as capture:
                         solver.coldstart()
@@ -974,7 +981,7 @@ class TestSCCAPGDDynamics(NewtonTestCase):
                         solver.step(state_1, state_0, control=None, contacts=None, dt=dt)
 
                     step_pair()
-                    if wp.get_device(device).is_cuda:
+                    if _captures(device):
                         with wp.ScopedCapture(device=device) as capture:
                             step_pair()
                         for _ in range(49):
