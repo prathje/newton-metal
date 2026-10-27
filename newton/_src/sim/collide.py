@@ -69,7 +69,7 @@ from ..sim.shape_contact_pairs import (
     _shape_contact_pair_sums_per_shape,
 )
 from ..sim.state import State
-from ..utils.device import supports_streams
+from ..utils.device import is_capturing, supports_streams
 
 # Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
 # option, which rejects some of them.
@@ -3371,7 +3371,7 @@ class CollisionPipeline:
         # soft-contact kernels that follow are tape-safe and recorded normally.
 
         # Eager calls copy the sticky rescale flag to the host and raise on a copy from an earlier call; never syncs.
-        check_unit_scale_sdf = self._shape_unit_scale_sdf.shape[0] > 0 and not wp.get_device(self.device).is_capturing
+        check_unit_scale_sdf = self._shape_unit_scale_sdf.shape[0] > 0 and not is_capturing(self.device)
         if check_unit_scale_sdf and self._unit_scale_sdf_rescaled_host.numpy()[0]:
             raise RuntimeError("Rescaled a unit-scale texture SDF shape; set dynamic_shape_scale=True (slower).")
 
