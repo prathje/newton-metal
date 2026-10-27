@@ -33,7 +33,6 @@ from ...sim import (
 )
 from ...sim.articulation import eval_fk, eval_jacobian, eval_mass_matrix
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
-from ...utils.device import is_metal
 from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase
 from . import contact_compliance as _contact_compliance
@@ -2678,7 +2677,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 combinations raise :class:`ValueError`. CUDA only: on CPU it raises
                 :class:`NotImplementedError`. Construction-only.
         """
-        if is_metal(model.device):
+        # Read the attribute directly: tests construct Steel with a stand-in device
+        # namespace (no Warp device) to check argument validation.
+        if getattr(model.device, "is_metal", False):
             # Steel has not been ported to or validated on Warp's Metal backend.
             raise NotImplementedError(STEEL_METAL_UNSUPPORTED_MESSAGE)
         solve_mode, articulated_contact_response = _normalize_solve_mode(solve_mode, articulated_contact_response)
