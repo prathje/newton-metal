@@ -17,7 +17,7 @@ from newton._src.solvers.kamino._src.integrators.euler import _integrate_semi_im
 from newton._src.solvers.kamino._src.integrators.moreau import _integrate_moreau_jean_second_inplace
 from newton._src.solvers.kamino._src.solver_kamino_impl import SolverKaminoImpl
 from newton._src.solvers.kamino.solver_kamino import SolverKamino
-from newton.tests.kamino import setup_test_output, setup_tests, test_context
+from newton.tests.kamino import setup_test_output, setup_tests, skip_lox_on_metal, test_context
 from newton.tests.unittest_utils import NewtonTestCase
 from newton.tests.utils.basics import (
     build_box_on_plane,
@@ -437,6 +437,7 @@ class _LOXTestCase(NewtonTestCase):
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
         self.default_device = wp.get_device(test_context.device)
+        skip_lox_on_metal(self, self.default_device)
 
     def make_config(self, compute_solution_metrics: bool = False) -> SolverKamino.Config:
         return SolverKamino.Config(
