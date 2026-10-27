@@ -33,6 +33,7 @@ from ...sim import (
 )
 from ...sim.articulation import eval_fk, eval_jacobian, eval_mass_matrix
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
+from ...utils.device import is_metal
 from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase
 from . import contact_compliance as _contact_compliance
@@ -1451,6 +1452,9 @@ class _FrictionGapOption(_StepOption):
         super().__set__(instance, value)
 
 
+STEEL_METAL_UNSUPPORTED_MESSAGE = "SolverSteel is not supported on Metal devices; use a CPU or CUDA device."
+
+
 class SolverSteel(SolverBase, CouplingInterface):
     """Reduced-coordinate articulated dynamics with a projected Gauss-Seidel constraint solve.
 
@@ -2674,6 +2678,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 combinations raise :class:`ValueError`. CUDA only: on CPU it raises
                 :class:`NotImplementedError`. Construction-only.
         """
+        if is_metal(model.device):
+            # Steel has not been ported to or validated on Warp's Metal backend.
+            raise NotImplementedError(STEEL_METAL_UNSUPPORTED_MESSAGE)
         solve_mode, articulated_contact_response = _normalize_solve_mode(solve_mode, articulated_contact_response)
         _validate_solve_mode(solve_mode, articulated_contact_response)
         if solve_mode == "colored" and not model.device.is_cuda:
