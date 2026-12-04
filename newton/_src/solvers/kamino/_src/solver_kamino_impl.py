@@ -224,7 +224,7 @@ class SolverKaminoImpl(SolverBase):
         # stay capturable there.
         device = self._model.device
         if is_metal(device) and not supports_conditional_graphs(device) and self._config.padmm.use_graph_conditionals:
-            msg.info("Metal graphs do not support conditional nodes. Disabling padmm.use_graph_conditionals.")
+            logger.info("Metal graphs do not support conditional nodes. Disabling padmm.use_graph_conditionals.")
             self._config.padmm.use_graph_conditionals = False
 
         # If graph conditionals are disabled in the PADMM solver, ensure that they
