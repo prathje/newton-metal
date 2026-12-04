@@ -11,7 +11,12 @@ import warp as wp
 import newton
 from newton._src.utils.device import supports_conditional_graphs
 from newton.solvers import SolverXPBD
-from newton.tests.unittest_utils import add_function_test, get_conditional_graph_test_devices, get_test_devices
+from newton.tests.unittest_utils import (
+    add_function_test,
+    get_conditional_graph_test_devices,
+    get_cuda_test_devices,
+    get_test_devices,
+)
 
 
 @wp.kernel
