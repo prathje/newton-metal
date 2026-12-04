@@ -15,7 +15,7 @@ from newton._src.solvers.kamino._src.kinematics.joints import d6_angular_coordin
 from newton.solvers import SolverKamino
 from newton.tests.kamino import setup_tests, test_context
 from newton.tests.kamino.utils.extract import extract_cts_jacobians, extract_dofs_jacobians
-from newton.tests.unittest_utils import requires
+from newton.tests.unittest_utils import _kamino_metal_unsupported_as_skip, requires
 
 _LINEAR = np.array(((1, 0, 0), (0, 1, 0), (0, 0, 1)), dtype=np.float32)
 _ANGULAR = _LINEAR[[2, 1, 0]]
@@ -70,6 +70,9 @@ class TestKaminoD6(unittest.TestCase):
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
         self.device = wp.get_device(test_context.device)
+        if getattr(self.device, "is_metal", False):
+            # The LOX-based tests skip on Metal, where Kamino's LOX solver is unsupported.
+            self.enterContext(_kamino_metal_unsupported_as_skip())
 
     def test_angular_jacobians_differentiate_coordinates(self):
         """Match angular velocity covectors to finite differences away from the chart singularities."""
