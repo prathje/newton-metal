@@ -904,17 +904,20 @@ class TestKaminoMetalLanes(unittest.TestCase):
         with self.assertRaisesRegex(NotImplementedError, "LOX dynamics solver is not supported on Metal"):
             SolverKamino(model, SolverKamino.Config(dynamics_solver="lox", use_collision_detector=False))
 
-    def test_ldl_rcm_ordering_rejected_on_metal(self):
-        # The RCM-ordered sparse LDL diverges from the CPU on Metal (heterogeneous SCC rollout: |qd| 400 vs 0.7):
-        # construction must fail loudly; the default MECA ordering stays available.
+    def test_ldl_solver_rejected_on_metal(self):
+        # The block-sparse LDL (new upstream, opt-in) differs from the CPU on Metal: the RCM ordering
+        # diverges in the heterogeneous SCC rollout (|qd| 400 vs 0.7), and with MECA the APGD Schur
+        # operator scale is off by 1.4%. Construction must fail loudly for both orderings.
         from newton._src.solvers.kamino._src.linalg.factorize.ldl_sparse import LDLBlockSparseSolver  # noqa: PLC0415
 
         info = DenseSquareMultiLinearInfo()
         info.finalize(dimensions=[6], dtype=wp.float32, device=self.metal)
         matrix = wp.zeros(info.matrix_shape, dtype=wp.float32, device=self.metal)
-        with self.assertRaisesRegex(NotImplementedError, "ordering='rcm'"):
-            LDLBlockSparseSolver(DenseLinearOperatorData(info=info, mat=matrix), ordering="rcm", device=self.metal)
-        LDLBlockSparseSolver(DenseLinearOperatorData(info=info, mat=matrix), ordering="meca", device=self.metal)
+        for ordering in ("meca", "rcm"):
+            with self.assertRaisesRegex(NotImplementedError, "LDLBlockSparseSolver is not supported on Metal"):
+                LDLBlockSparseSolver(
+                    DenseLinearOperatorData(info=info, mat=matrix), ordering=ordering, device=self.metal
+                )
 
     def test_rcm_blocked_cholesky_matches_cpu_bitwise(self):
         # Metal traverses the RCM graph in the CPU's order, and its factorize/solve kernels

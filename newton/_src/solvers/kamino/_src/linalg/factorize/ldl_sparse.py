@@ -51,9 +51,9 @@ _Rhs = wp.array[wp.float32] | wp.array2d[wp.float32]
 ###
 
 
-LDL_RCM_METAL_UNSUPPORTED_MESSAGE = (
-    "LDLBlockSparseSolver(ordering='rcm') is not supported on Metal devices yet (its solutions diverge from "
-    "the CPU's there); use ordering='meca' (the default), another linear solver, or a CPU or CUDA device."
+LDL_METAL_UNSUPPORTED_MESSAGE = (
+    "LDLBlockSparseSolver is not supported on Metal devices yet (its results differ from the CPU's there); "
+    "use the LLTB or LLTBRCM solvers, or a CPU or CUDA device."
 )
 
 
@@ -639,8 +639,8 @@ class LDLBlockSparseSolver(DirectSolver):
             raise ValueError("LDLBlockSparseSolver supports float32 matrices.")
         if operator.info.itype != wp.int32:
             raise ValueError("LDLBlockSparseSolver supports int32 indices.")
-        if is_metal(self._device) and self._ordering == "rcm":
-            raise NotImplementedError(LDL_RCM_METAL_UNSUPPORTED_MESSAGE)
+        if is_metal(self._device):
+            raise NotImplementedError(LDL_METAL_UNSUPPORTED_MESSAGE)
         info = operator.info
         self._device = info.dim.device
         capacities = info.maxdim.numpy().tolist()
