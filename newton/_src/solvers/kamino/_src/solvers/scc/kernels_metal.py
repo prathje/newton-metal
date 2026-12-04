@@ -31,7 +31,7 @@ from .kernels import (
     _project_contact_tangent_update,
     _sync_threads,
 )
-from .types import DVIConfigStruct, DVIStatus
+from .types import SCCConfigStruct, SCCStatus
 
 wp.set_module_options({"enable_backward": False})
 
@@ -48,9 +48,8 @@ def _make_dense_pgs_rows_kernel(width: int):
     """
 
     @wp.kernel(module="unique", module_options={"enable_backward": False})
-    def _solve_dvi_inequalities_colored_pgs_rows(
+    def _solve_scc_inequalities_colored_pgs_rows(
         problem_dim: wp.array[int32],
-        problem_mio: wp.array[int32],
         problem_vio: wp.array[int32],
         problem_nbc: wp.array[int32],
         problem_nl: wp.array[int32],
@@ -64,22 +63,23 @@ def _make_dense_pgs_rows_kernel(width: int):
         problem_mu: wp.array[float32],
         problem_bound_lower: wp.array[float32],
         problem_bound_upper: wp.array[float32],
-        problem_D: wp.array[float32],
-        problem_D_t: wp.array[float32],
+        problem_D_storage: wp.array2d[float32],
+        problem_D_t_storage: wp.array2d[float32],
+        problem_delassus_D_storage: wp.array2d[float32],
         problem_P: wp.array[float32],
         problem_v_b: wp.array[float32],
         block_iteration: int32,
         inequality_num_colors: wp.array[int32],
         inequality_ids_by_color: wp.array[int32],
         inequality_color_starts: wp.array[int32],
-        solver_config: wp.array[DVIConfigStruct],
+        solver_config: wp.array[SCCConfigStruct],
         enable_adaptive: wp.bool,
-        solver_status: wp.array[DVIStatus],
+        solver_status: wp.array[SCCStatus],
         state_delta: wp.array[float32],
         state_v_aug: wp.array[float32],
         solution_lambdas: wp.array[float32],
     ):
-        """Metal variant of :func:`_solve_dvi_inequalities_colored_pgs` (see the module docstring).
+        """Metal variant of :func:`_solve_scc_inequalities_colored_pgs` (see the module docstring).
 
         Runs the full sweep budget: the adaptive early exit (CUDA only, ``enable_adaptive``)
         needs block reductions, which a barrier-only wide block does not have. Metal never
@@ -106,6 +106,9 @@ def _make_dense_pgs_rows_kernel(width: int):
                 for row in range(problem_dim[wid]):
                     solution_lambdas[problem_vio[wid] + row] = wp.nan
             return
+        problem_D = problem_D_storage[wid]
+        problem_D_t = problem_D_t_storage[wid]
+        problem_delassus_D = problem_delassus_D_storage[wid]
         cfg = solver_config[wid]
         if block_iteration >= int32(0) and block_iteration >= cfg.max_alternating_iterations:
             return
@@ -121,7 +124,6 @@ def _make_dense_pgs_rows_kernel(width: int):
                 solver_status[wid] = status
             return
         ncts = problem_dim[wid]
-        mio = problem_mio[wid]
         vio = problem_vio[wid]
         bcgo = problem_bcgo[wid]
         lcgo = problem_lcgo[wid]
@@ -155,6 +157,11 @@ def _make_dense_pgs_rows_kernel(width: int):
                         color = num_colors - int32(1) - color_index
                     color_start = inequality_color_starts[schedule_offset + color]
                     color_end = inequality_color_starts[schedule_offset + color + int32(1)]
+                    # Colors list their inequalities by ascending id, and contacts have
+                    # the highest ids. A color whose last id is no contact has no
+                    # tangent rows, so the whole block skips it and both barriers.
+                    if phase == int32(1) and inequality_ids_by_color[uio + color_end - int32(1)] < nbc + nl:
+                        continue
                     color_slot = color_start + lane
                     while color_slot < color_end:
                         uid = inequality_ids_by_color[uio + color_slot]
@@ -170,7 +177,7 @@ def _make_dense_pgs_rows_kernel(width: int):
                                 vec_idx = vio + column
                                 bio = bcio + uid
                                 lambda_bound_old = solution_lambdas[vec_idx]
-                                diagonal = wp.abs(problem_D[mio + ncts * column + column])
+                                diagonal = wp.abs(problem_D[ncts * column + column])
                                 lambda_bound_new = _project_box_update(
                                     lambda_bound_old,
                                     state_v_aug[vec_idx],
@@ -189,7 +196,7 @@ def _make_dense_pgs_rows_kernel(width: int):
                             else:
                                 vec_idx = vio + column
                                 lambda_limit_old = solution_lambdas[vec_idx]
-                                diagonal = wp.abs(problem_D[mio + ncts * column + column])
+                                diagonal = wp.abs(problem_D[ncts * column + column])
                                 lambda_limit_new = lambda_limit_old
                                 if diagonal > FLOAT32_EPS:
                                     lambda_limit_new = wp.max(
@@ -206,7 +213,7 @@ def _make_dense_pgs_rows_kernel(width: int):
                                 column += int32(2)
                                 vec_idx = vio + column
                                 lambda_n_old = solution_lambdas[vec_idx]
-                                diagonal_n = wp.abs(problem_D[mio + ncts * column + column])
+                                diagonal_n = wp.abs(problem_D[ncts * column + column])
                                 lambda_n_new = _project_contact_normal_update(
                                     lambda_n_old,
                                     state_v_aug[vec_idx],
@@ -221,14 +228,14 @@ def _make_dense_pgs_rows_kernel(width: int):
                                 vec_idx = vio + column
                                 lambda_t0_old = solution_lambdas[vec_idx]
                                 lambda_t1_old = solution_lambdas[vec_idx + int32(1)]
-                                diagonal_t0 = wp.abs(problem_D[mio + ncts * column + column])
-                                diagonal_t1 = wp.abs(problem_D[mio + ncts * (column + int32(1)) + column + int32(1)])
+                                diagonal_t0 = wp.abs(problem_D[ncts * column + column])
+                                diagonal_t1 = wp.abs(problem_D[ncts * (column + int32(1)) + column + int32(1)])
                                 lambda_t_old = wp.vec2f(lambda_t0_old, lambda_t1_old)
                                 lambda_t_new = _project_contact_tangent_update(
                                     lambda_t_old,
                                     wp.vec2f(state_v_aug[vec_idx], state_v_aug[vec_idx + int32(1)]),
                                     wp.vec2f(diagonal_t0, diagonal_t1),
-                                    problem_D[mio + ncts * column + column + int32(1)],
+                                    problem_D[ncts * column + column + int32(1)],
                                     cfg.regularization,
                                     cfg.omega,
                                     problem_mu[cio + cid]
@@ -236,7 +243,7 @@ def _make_dense_pgs_rows_kernel(width: int):
                                         solution_lambdas[vec_idx + int32(2)],
                                         problem_v_b[vec_idx + int32(2)],
                                         problem_P[vec_idx + int32(2)],
-                                        wp.abs(problem_D[mio + ncts * (column + int32(2)) + column + int32(2)]),
+                                        wp.abs(problem_delassus_D[ncts * (column + int32(2)) + column + int32(2)]),
                                         cfg.regularization,
                                         cfg.omega,
                                     ),
@@ -280,11 +287,11 @@ def _make_dense_pgs_rows_kernel(width: int):
                                         column_count = int32(2)
                                 elif uid >= nbc:
                                     column = lcgo + uid - nbc
-                                # problem_D_t[mio + ncts * c + r] == problem_D[mio + ncts * r + c]
-                                col_mio = mio + ncts * column + row
-                                dv = problem_D_t[col_mio] * state_delta[vio + column]
+                                # problem_D_t[ncts * c + r] == problem_D[ncts * r + c]
+                                col_start = ncts * column + row
+                                dv = problem_D_t[col_start] * state_delta[vio + column]
                                 if column_count == int32(2):
-                                    dv += problem_D_t[col_mio + ncts] * state_delta[vio + column + int32(1)]
+                                    dv += problem_D_t[col_start + ncts] * state_delta[vio + column + int32(1)]
                                 velocity = velocity + dv
                         state_v_aug[vio + row] = velocity
                         row_task += threads_per_world
@@ -295,7 +302,7 @@ def _make_dense_pgs_rows_kernel(width: int):
             status.iterations = completed_sweeps
             solver_status[wid] = status
 
-    return _solve_dvi_inequalities_colored_pgs_rows
+    return _solve_scc_inequalities_colored_pgs_rows
 
 
 _DENSE_PGS_ROWS_KERNELS: dict = {}
@@ -313,19 +320,17 @@ def dense_pgs_rows_kernel(width: int):
 @wp.kernel
 def _transpose_dense_world_blocks(
     problem_dim: wp.array[int32],
-    problem_mio: wp.array[int32],
-    src: wp.array[float32],
-    dst: wp.array[float32],
+    src: wp.array2d[float32],
+    dst: wp.array2d[float32],
 ):
-    """``dst[mio + n * j + i] = src[mio + n * i + j]`` for each world's ``n x n`` block."""
+    """``dst[w, n * j + i] = src[w, n * i + j]`` for each world's ``n x n`` block (row ``w``)."""
     wid, tid = wp.tid()
     n = problem_dim[wid]
     if tid >= n * n:
         return
     i = tid / n
     j = tid - i * n
-    mio = problem_mio[wid]
-    dst[mio + n * j + i] = src[mio + n * i + j]
+    dst[wid, n * j + i] = src[wid, n * i + j]
 
 
 @wp.func
@@ -342,11 +347,10 @@ def _response_tile_skipped(
 def _solve_bilateral_unilateral_response_columns(
     problem_dim: wp.array[int32],
     problem_njc: wp.array[int32],
-    bilateral_mio: wp.array[int32],
     bilateral_ld: wp.array[int32],
     bilateral_vio: wp.array[int32],
     bilateral_P: wp.array[float32],
-    bilateral_L: wp.array[float32],
+    bilateral_L_storage: wp.array2d[float32],
     bilateral_permutation: wp.array[int32],
     use_permutation: bool,
     response_mio: wp.array[int32],
@@ -377,7 +381,7 @@ def _solve_bilateral_unilateral_response_columns(
     nu = problem_dim[wid] - njc
     if unilateral >= nu:
         return
-    factor = bilateral_mio[wid]
+    bilateral_L = bilateral_L_storage[wid]
     ld = bilateral_ld[wid]
     bvio = bilateral_vio[wid]
     offset = response_mio[wid]
@@ -396,7 +400,7 @@ def _solve_bilateral_unilateral_response_columns(
         rhs = bilateral_P[bvio + original_row] * coupling[offset + original_row * unilateral_stride + unilateral]
         if first_row == njc and rhs != float32(0.0):
             first_row = row
-        pivot = bilateral_L[factor + ld * row + row]
+        pivot = bilateral_L[ld * row + row]
         if not (wp.isfinite(rhs) and wp.isfinite(pivot) and pivot != float32(0.0)):
             finite = False
     skip_tiles = use_pattern and finite
@@ -433,11 +437,8 @@ def _solve_bilateral_unilateral_response_columns(
                 k_begin = wp.max(first_row, col_tile * bs)
                 k_end = wp.min(row, (col_tile + int32(1)) * bs)
                 for k in range(k_begin, k_end):
-                    value -= (
-                        bilateral_L[factor + ld * row + k]
-                        * response_factor[offset + k * unilateral_stride + unilateral]
-                    )
-        solved = value / bilateral_L[factor + ld * row + row]
+                    value -= bilateral_L[ld * row + k] * response_factor[offset + k * unilateral_stride + unilateral]
+        solved = value / bilateral_L[ld * row + row]
         response_factor[offset + row * unilateral_stride + unilateral] = solved
         if use_mask and solved != float32(0.0):
             nonzero_tiles = nonzero_tiles | (wp.uint64(1) << wp.uint64(row_tile))
@@ -454,11 +455,8 @@ def _solve_bilateral_unilateral_response_columns(
                 k_begin = wp.max(row + int32(1), row_tile * bs)
                 k_end = wp.min(njc, (row_tile + int32(1)) * bs)
                 for k in range(k_begin, k_end):
-                    value -= (
-                        bilateral_L[factor + ld * k + row]
-                        * response_factor[offset + k * unilateral_stride + unilateral]
-                    )
-        solved = value / bilateral_L[factor + ld * row + row]
+                    value -= bilateral_L[ld * k + row] * response_factor[offset + k * unilateral_stride + unilateral]
+        solved = value / bilateral_L[ld * row + row]
         response_factor[offset + row * unilateral_stride + unilateral] = solved
         if use_mask and solved != float32(0.0):
             nonzero_tiles = nonzero_tiles | (wp.uint64(1) << wp.uint64(col_tile))

@@ -26,6 +26,7 @@ into captured graphs like any Warp launch. Nothing here runs on CPU or CUDA.
 from __future__ import annotations
 
 import os
+import struct
 
 import warp as wp
 
@@ -65,9 +66,10 @@ static inline float div_rn(float a, float b, float ib)
 }
 
 kernel void kamino_llt_factorize_wide(device const int* dims [[buffer(0)]],
-                                      device const int* mios [[buffer(1)]],
+                                      constant int& lda [[buffer(1)]],
                                       device const float* Aall [[buffer(2)]],
                                       device float* Lall [[buffer(3)]],
+                                      constant int& ldl [[buffer(4)]],
                                       uint w [[threadgroup_position_in_grid]],
                                       uint t [[thread_index_in_threadgroup]],
                                       uint lane [[thread_index_in_simdgroup]],
@@ -79,9 +81,9 @@ kernel void kamino_llt_factorize_wide(device const int* dims [[buffer(0)]],
     if (n <= 0) {
         return;
     }
-    const long m0 = mios[w];
-    device const float* A = Aall + m0;
-    device float* L = Lall + m0;
+    // Block w is row w of the 2-D A / L storage (row strides lda / ldl, in floats).
+    device const float* A = Aall + (long)w * lda;
+    device float* L = Lall + (long)w * ldl;
 
     for (int p0 = 0; p0 < n; p0 += 32) {
         const int pc = min(32, n - p0);
@@ -244,12 +246,18 @@ def _slice(arr: wp.array):
     return BufferSlice(buf, off)
 
 
+def _row_stride(arr: wp.array) -> tuple[bytes, int]:
+    """Row stride (in elements) of a 2-D float32 block storage, as a ``setBytes`` argument."""
+    if arr.ndim != 2 or arr.strides[1] != 4 or arr.strides[0] % 4 != 0:
+        raise ValueError(f"Kamino wide LLT: expected 2-D float32 block rows with unit inner stride, got {arr.strides}")
+    return (struct.pack("<i", arr.strides[0] // 4), 4)
+
+
 def llt_wide_factorize(
     num_blocks: int,
     dim: wp.array[wp.int32],
-    mio: wp.array[wp.int32],
-    A: wp.array[wp.float32],
-    L: wp.array[wp.float32],
+    A: wp.array2d[wp.float32],
+    L: wp.array2d[wp.float32],
     tg: int = LLT_WIDE_TG_SIZE,
 ) -> None:
     """Factorize ``A = L L^T`` per block with one threadgroup per block (Metal only)."""
@@ -267,8 +275,8 @@ def llt_wide_factorize(
         )
     get_dispatcher().dispatch(
         pso,
-        [_slice(dim), _slice(mio), _slice(A), _slice(L)],
+        [_slice(dim), _row_stride(A), _slice(A), _slice(L), _row_stride(L)],
         (tg * num_blocks, 1, 1),
         (tg, 1, 1),
-        binding_modes=["r", "r", "r", "rw"],
+        binding_modes=["r", None, "r", "rw", None],
     )

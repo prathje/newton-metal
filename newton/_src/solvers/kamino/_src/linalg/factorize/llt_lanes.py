@@ -63,48 +63,48 @@ _vec8f = wp.types.vector(length=8, dtype=wp.float32)
 def llt_lanes_factorize_kernel(
     # Inputs:
     dim: wp.array[wp.int32],
-    mio: wp.array[wp.int32],
-    A: wp.array[wp.float32],
+    A: wp.array2d[wp.float32],
     # Outputs:
-    L: wp.array[wp.float32],
+    L: wp.array2d[wp.float32],
 ):
     """Column-by-column (Cholesky-Crout) factorization ``A = L L^T`` of each ``n x n`` block.
+
+    Block ``wid`` is row ``wid`` of ``A``/``L``, stored row-major with leading dimension ``n``.
 
     Writes the lower triangle of ``L`` and zeros its strict upper triangle.
     """
     wid, lane = wp.tid()
     num_lanes = wp.block_dim()
     n = dim[wid]
-    m0 = mio[wid]
     for k in range(n):
-        rk = m0 + k * n
+        rk = k * n
         # Pivot: L[k, k] = sqrt(A[k, k] - sum_j L[k, j]^2), split over the lanes.
         s = wp.float32(0.0)
         for j in range(lane, k, num_lanes):
-            s += L[rk + j] * L[rk + j]
+            s += L[wid, rk + j] * L[wid, rk + j]
         # NOTE: the reduction must stay in the kernel body (not a wp.func) for Metal's lane lowering.
-        d = wp.sqrt(A[rk + k] - wp.tile_extract(wp.tile_reduce(wp.add, wp.tile(s)), 0))
+        d = wp.sqrt(A[wid, rk + k] - wp.tile_extract(wp.tile_reduce(wp.add, wp.tile(s)), 0))
         # Column k below the pivot: each lane updates the rows it owns. The loads of
         # L[i, :k] . L[k, :k] are issued eight at a time (see llt_lanes_solve_kernel); the
         # subtraction stays sequential in j (masked entries subtract an exact zero).
         first = k + 1 + ((lane - (k + 1)) % num_lanes + num_lanes) % num_lanes
         for i in range(first, n, num_lanes):
-            ri = m0 + i * n
-            acc = A[ri + k]
+            ri = i * n
+            acc = A[wid, ri + k]
             for j in range(0, k, 8):
                 lv = _vec8f()
                 kv = _vec8f()
                 for q in range(8):
                     jq = wp.min(j + q, k - 1)
-                    lv[q] = wp.where(j + q < k, L[ri + jq], 0.0)
-                    kv[q] = L[rk + jq]
+                    lv[q] = wp.where(j + q < k, L[wid, ri + jq], 0.0)
+                    kv[q] = L[wid, rk + jq]
                 for q in range(8):
                     acc -= lv[q] * kv[q]
-            L[ri + k] = acc / d
+            L[wid, ri + k] = acc / d
         if lane == k % num_lanes:
-            L[rk + k] = d
+            L[wid, rk + k] = d
             for j in range(k + 1, n):
-                L[rk + j] = wp.float32(0.0)
+                L[wid, rk + j] = wp.float32(0.0)
         # Row k + 1 (owned by another lane) is read by every lane in the next column.
         _sync_threads()
 
@@ -113,9 +113,8 @@ def llt_lanes_factorize_kernel(
 def llt_lanes_solve_kernel(
     # Inputs:
     dim: wp.array[wp.int32],
-    mio: wp.array[wp.int32],
     vio: wp.array[wp.int32],
-    L: wp.array[wp.float32],
+    L: wp.array2d[wp.float32],
     b: wp.array[wp.float32],
     # Outputs:
     y: wp.array[wp.float32],
@@ -132,7 +131,6 @@ def llt_lanes_solve_kernel(
     wid, lane = wp.tid()
     num_lanes = wp.block_dim()
     n = dim[wid]
-    m0 = mio[wid]
     v0 = vio[wid]
     last = n - 1
 
@@ -140,8 +138,8 @@ def llt_lanes_solve_kernel(
     for p0 in range(0, n, num_lanes):
         i = p0 + lane
         ic = wp.min(i, last)
-        ri = m0 + ic * n
-        diag = L[ri + ic]
+        ri = ic * n
+        diag = L[wid, ri + ic]
         res = b[v0 + ic]
         # Rows above the panel: res -= L[i, :p0] . y[:p0]
         s = wp.float32(0.0)
@@ -150,7 +148,7 @@ def llt_lanes_solve_kernel(
             yv = _vec8f()
             for k in range(8):
                 jk = wp.min(j + k, p0 - 1)
-                lv[k] = wp.where(j + k < p0, L[ri + jk], 0.0)
+                lv[k] = wp.where(j + k < p0, L[wid, ri + jk], 0.0)
                 yv[k] = y[v0 + jk]
             s += wp.dot(lv, yv)
         res -= s
@@ -158,7 +156,7 @@ def llt_lanes_solve_kernel(
         for jb in range(0, num_lanes, 8):
             lv = _vec8f()
             for k in range(8):
-                lv[k] = L[ri + wp.min(p0 + jb + k, last)]
+                lv[k] = L[wid, ri + wp.min(p0 + jb + k, last)]
             for k in range(8):
                 jj = jb + k
                 if jj < num_lanes:
@@ -176,7 +174,7 @@ def llt_lanes_solve_kernel(
         p0 = (num_panels - 1 - pp) * num_lanes
         i = p0 + lane
         ic = wp.min(i, last)
-        diag = L[m0 + ic * n + ic]
+        diag = L[wid, ic * n + ic]
         res = y[v0 + ic]
         # Rows below the panel: res -= L[p0 + num_lanes:, i] . x[p0 + num_lanes:]
         s = wp.float32(0.0)
@@ -185,7 +183,7 @@ def llt_lanes_solve_kernel(
             xv = _vec8f()
             for k in range(8):
                 jk = wp.min(j + k, last)
-                lv[k] = wp.where(j + k < n, L[m0 + jk * n + ic], 0.0)
+                lv[k] = wp.where(j + k < n, L[wid, jk * n + ic], 0.0)
                 xv[k] = x[v0 + jk]
             s += wp.dot(lv, xv)
         res -= s
@@ -194,7 +192,7 @@ def llt_lanes_solve_kernel(
             lv = _vec8f()
             for k in range(8):
                 jj = num_lanes - 1 - (jb + k)
-                lv[k] = L[m0 + wp.clamp(p0 + jj, 0, last) * n + ic]
+                lv[k] = L[wid, wp.clamp(p0 + jj, 0, last) * n + ic]
             for k in range(8):
                 jj = num_lanes - 1 - (jb + k)
                 if jj >= 0 and p0 + jj < n:
@@ -214,16 +212,15 @@ def llt_lanes_solve_kernel(
 def llt_lanes_factorize(
     num_blocks: int,
     dim: wp.array[wp.int32],
-    mio: wp.array[wp.int32],
-    A: wp.array[wp.float32],
-    L: wp.array[wp.float32],
+    A: wp.array2d[wp.float32],
+    L: wp.array2d[wp.float32],
     block_dim: int = LLT_LANES_BLOCK_DIM,
 ):
     """Launches :func:`llt_lanes_factorize_kernel` with one thread block per matrix."""
     wp.launch_tiled(
         kernel=llt_lanes_factorize_kernel,
         dim=num_blocks,
-        inputs=[dim, mio, A, L],
+        inputs=[dim, A, L],
         block_dim=block_dim,
         device=A.device,
     )
@@ -232,9 +229,8 @@ def llt_lanes_factorize(
 def llt_lanes_solve(
     num_blocks: int,
     dim: wp.array[wp.int32],
-    mio: wp.array[wp.int32],
     vio: wp.array[wp.int32],
-    L: wp.array[wp.float32],
+    L: wp.array2d[wp.float32],
     b: wp.array[wp.float32],
     y: wp.array[wp.float32],
     x: wp.array[wp.float32],
@@ -244,7 +240,7 @@ def llt_lanes_solve(
     wp.launch_tiled(
         kernel=llt_lanes_solve_kernel,
         dim=num_blocks,
-        inputs=[dim, mio, vio, L, b, y, x],
+        inputs=[dim, vio, L, b, y, x],
         block_dim=block_dim,
         device=L.device,
     )
@@ -253,12 +249,11 @@ def llt_lanes_solve(
 def llt_lanes_solve_inplace(
     num_blocks: int,
     dim: wp.array[wp.int32],
-    mio: wp.array[wp.int32],
     vio: wp.array[wp.int32],
-    L: wp.array[wp.float32],
+    L: wp.array2d[wp.float32],
     y: wp.array[wp.float32],
     x: wp.array[wp.float32],
     block_dim: int = LLT_LANES_BLOCK_DIM,
 ):
     """In-place variant of :func:`llt_lanes_solve`: ``x`` holds ``b`` on entry."""
-    llt_lanes_solve(num_blocks, dim, mio, vio, L, x, y, x, block_dim=block_dim)
+    llt_lanes_solve(num_blocks, dim, vio, L, x, y, x, block_dim=block_dim)

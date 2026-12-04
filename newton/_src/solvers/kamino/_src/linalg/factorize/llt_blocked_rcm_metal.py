@@ -64,12 +64,11 @@ def _make_factorize_kernel(block_size: int, width: int):
     def llt_blocked_rcm_factorize_metal(
         dim: wp.array[int32],
         ld: wp.array[int32],
-        mio: wp.array[int32],
         tpo: wp.array[int32],
-        A: wp.array[float32],
+        A: wp.array2d[float32],
         tile_pattern: wp.array[int32],
         clear_skipped: bool,
-        L: wp.array[float32],
+        L: wp.array2d[float32],
     ):
         b, lane = wp.tid()
         block = int32(wp.block_dim())
@@ -83,12 +82,11 @@ def _make_factorize_kernel(block_size: int, width: int):
             # Any other block model would split one factorization: poison it instead.
             if lane == int32(0):
                 for e in range(dim[b]):
-                    L[mio[b] + e * ld[b] + e] = wp.nan
+                    L[b, e * ld[b] + e] = wp.nan
             return
 
         n = dim[b]
         stride = ld[b]
-        off = mio[b]
         tp = tpo[b]
         n_tiles = (n + int32(BS - 1)) / int32(BS)
 
@@ -106,19 +104,19 @@ def _make_factorize_kernel(block_size: int, width: int):
                     value = float32(0.0)
                     if r < kv and c < kv:
                         if r >= c:
-                            value = A[off + (k + r) * stride + k + c]
+                            value = A[b, (k + r) * stride + k + c]
                             for tj in range(tk):
                                 if tile_pattern[tp + tk * n_tiles + tj] != int32(0):
                                     j = tj * int32(BS)
-                                    row_r = off + (k + r) * stride + j
-                                    row_c = off + (k + c) * stride + j
+                                    row_r = (k + r) * stride + j
+                                    row_c = (k + c) * stride + j
                                     s = float32(0.0)
                                     for q in range(BS):
-                                        s = _fma(L[row_r + q], L[row_c + q], s)
+                                        s = _fma(L[b, row_r + q], L[b, row_c + q], s)
                                     value = -s + value
                     elif r == c:
                         value = float32(1.0)
-                    L[off + (k + r) * stride + k + c] = value
+                    L[b, (k + r) * stride + k + c] = value
                 e += nthreads
             _sync_threads()
 
@@ -128,26 +126,26 @@ def _make_factorize_kernel(block_size: int, width: int):
             pivot = float32(0.0)
             for jc in range(kv):
                 if jc > int32(0) and lane == int32(0):
-                    L[off + (k + jc - int32(1)) * stride + k + jc - int32(1)] = pivot
-                row_j = off + (k + jc) * stride + k
-                s = L[row_j + jc]
+                    L[b, (k + jc - int32(1)) * stride + k + jc - int32(1)] = pivot
+                row_j = (k + jc) * stride + k
+                s = L[b, row_j + jc]
                 for kk in range(jc):
-                    rv = L[row_j + kk]
+                    rv = L[b, row_j + kk]
                     s -= rv * rv
                 s = wp.sqrt(s)
                 inv_s = float32(1.0) / s
                 pivot = s
                 i = jc + int32(1) + lane
                 while i < kv:
-                    row_i = off + (k + i) * stride + k
-                    s_i = L[row_i + jc]
+                    row_i = (k + i) * stride + k
+                    s_i = L[b, row_i + jc]
                     for kk in range(jc):
-                        s_i -= L[row_i + kk] * L[row_j + kk]
-                    L[row_i + jc] = s_i * inv_s
+                        s_i -= L[b, row_i + kk] * L[b, row_j + kk]
+                    L[b, row_i + jc] = s_i * inv_s
                     i += nthreads
                 _sync_threads()
             if kv > int32(0) and lane == int32(0):
-                L[off + (k + kv - int32(1)) * stride + k + kv - int32(1)] = pivot
+                L[b, (k + kv - int32(1)) * stride + k + kv - int32(1)] = pivot
             _sync_threads()
 
             # 3. Panel tiles below the diagonal: each thread owns one row of one tile,
@@ -157,20 +155,20 @@ def _make_factorize_kernel(block_size: int, width: int):
             while t < panel_rows:
                 ti = tk + int32(1) + t / int32(BS)
                 row = ti * int32(BS) + t % int32(BS)
-                row_base = off + row * stride
+                row_base = row * stride
                 if row < stride:
                     if tile_pattern[tp + ti * n_tiles + tk] == int32(0):
                         if clear_skipped:
                             for c in range(BS):
-                                L[row_base + k + c] = float32(0.0)
+                                L[b, row_base + k + c] = float32(0.0)
                     elif row >= n:
                         # Identity-padded rows beyond n hold zeros in this panel.
                         for c in range(BS):
-                            L[row_base + k + c] = float32(0.0)
+                            L[b, row_base + k + c] = float32(0.0)
                     else:
                         for c in range(BS):
-                            col_base = off + (k + c) * stride
-                            value = A[row_base + k + c]
+                            col_base = (k + c) * stride
+                            value = A[b, row_base + k + c]
                             for tj in range(tk):
                                 if tile_pattern[tp + ti * n_tiles + tj] != int32(0) and tile_pattern[
                                     tp + tk * n_tiles + tj
@@ -178,14 +176,14 @@ def _make_factorize_kernel(block_size: int, width: int):
                                     j = tj * int32(BS)
                                     s = float32(0.0)
                                     for q in range(BS):
-                                        s = _fma(L[row_base + j + q], L[col_base + j + q], s)
+                                        s = _fma(L[b, row_base + j + q], L[b, col_base + j + q], s)
                                     value = -s + value
                             for jj in range(c):
-                                value -= L[col_base + k + jj] * L[row_base + k + jj]
-                            diagonal = L[col_base + k + c]
+                                value -= L[b, col_base + k + jj] * L[b, row_base + k + jj]
+                            diagonal = L[b, col_base + k + c]
                             if diagonal != float32(0.0):
                                 value = value / diagonal
-                            L[row_base + k + c] = value
+                            L[b, row_base + k + c] = value
                 t += nthreads
             _sync_threads()
 
@@ -210,11 +208,10 @@ def _make_solve_kernels(block_size: int, width: int, forward: bool, backward: bo
         permuted: bool,
         dim: wp.array[int32],
         ld: wp.array[int32],
-        mio: wp.array[int32],
         vio: wp.array[int32],
         tpo: wp.array[int32],
         P: wp.array[int32],
-        L: wp.array[float32],
+        L: wp.array2d[float32],
         tile_pattern: wp.array[int32],
         b: wp.array[float32],
         y: wp.array[float32],
@@ -223,7 +220,6 @@ def _make_solve_kernels(block_size: int, width: int, forward: bool, backward: bo
     ):
         n = dim[wid]
         stride = ld[wid]
-        off = mio[wid]
         v = vio[wid]
         tp = tpo[wid]
         n_tiles = (n + int32(BS - 1)) / int32(BS)
@@ -243,14 +239,14 @@ def _make_solve_kernels(block_size: int, width: int, forward: bool, backward: bo
                 # Off-diagonal tiles: one thread per row, tiles and columns ascending.
                 r = lane
                 while r < kv:
-                    row_base = off + (i + r) * stride
+                    row_base = (i + r) * stride
                     value = y[v + i + r]
                     for tj in range(ti):
                         if tile_pattern[tp + ti * n_tiles + tj] != int32(0):
                             j = tj * int32(BS)
                             s = float32(0.0)
                             for q in range(BS):
-                                s = _fma(L[row_base + j + q], y[v + j + q], s)
+                                s = _fma(L[wid, row_base + j + q], y[v + j + q], s)
                             value = -s + value
                     y[v + i + r] = value
                     r += nthreads
@@ -258,11 +254,11 @@ def _make_solve_kernels(block_size: int, width: int, forward: bool, backward: bo
                 # Diagonal tile: sequential forward substitution (Warp's vector-RHS tile solve).
                 if lane == int32(0):
                     for c in range(kv):
-                        row_base = off + (i + c) * stride + i
+                        row_base = (i + c) * stride + i
                         value = y[v + i + c]
                         for jj in range(c):
-                            value -= L[row_base + jj] * y[v + i + jj]
-                        diagonal = L[row_base + c]
+                            value -= L[wid, row_base + jj] * y[v + i + jj]
+                        diagonal = L[wid, row_base + c]
                         if diagonal != float32(0.0):
                             value = value / diagonal
                         y[v + i + c] = value
@@ -283,7 +279,7 @@ def _make_solve_kernels(block_size: int, width: int, forward: bool, backward: bo
                             # Rows beyond n read as zero in the tile kernel; their terms vanish.
                             q_end = wp.min(int32(BS), n - j)
                             for q in range(q_end):
-                                s = _fma(L[off + (j + q) * stride + i + r], x_hat[v + j + q], s)
+                                s = _fma(L[wid, (j + q) * stride + i + r], x_hat[v + j + q], s)
                             value = -s + value
                     x_hat[v + i + r] = value
                     r += nthreads
@@ -293,8 +289,8 @@ def _make_solve_kernels(block_size: int, width: int, forward: bool, backward: bo
                         c = kv - int32(1) - reverse_c
                         value = x_hat[v + i + c]
                         for jj in range(c + int32(1), kv):
-                            value -= L[off + (i + jj) * stride + i + c] * x_hat[v + i + jj]
-                        diagonal = L[off + (i + c) * stride + i + c]
+                            value -= L[wid, (i + jj) * stride + i + c] * x_hat[v + i + jj]
+                        diagonal = L[wid, (i + c) * stride + i + c]
                         if diagonal != float32(0.0):
                             value = value / diagonal
                         x_hat[v + i + c] = value
@@ -309,11 +305,10 @@ def _make_solve_kernels(block_size: int, width: int, forward: bool, backward: bo
     def llt_blocked_rcm_solve_metal(
         dim: wp.array[int32],
         ld: wp.array[int32],
-        mio: wp.array[int32],
         vio: wp.array[int32],
         tpo: wp.array[int32],
         P: wp.array[int32],
-        L: wp.array[float32],
+        L: wp.array2d[float32],
         tile_pattern: wp.array[int32],
         b: wp.array[float32],
         y: wp.array[float32],
@@ -335,16 +330,15 @@ def _make_solve_kernels(block_size: int, width: int, forward: bool, backward: bo
                     y[vio[wid] + row] = wp.nan
                     x_hat[vio[wid] + row] = wp.nan
             return
-        solve_block(wid, lane, nthreads, True, dim, ld, mio, vio, tpo, P, L, tile_pattern, b, y, x_hat, x)
+        solve_block(wid, lane, nthreads, True, dim, ld, vio, tpo, P, L, tile_pattern, b, y, x_hat, x)
 
     @wp.kernel(module="unique", module_options={"enable_backward": False})
     def llt_blocked_rcm_solve_inplace_metal(
         dim: wp.array[int32],
         ld: wp.array[int32],
-        mio: wp.array[int32],
         vio: wp.array[int32],
         tpo: wp.array[int32],
-        L: wp.array[float32],
+        L: wp.array2d[float32],
         tile_pattern: wp.array[int32],
         y: wp.array[float32],
         x: wp.array[float32],
@@ -361,7 +355,7 @@ def _make_solve_kernels(block_size: int, width: int, forward: bool, backward: bo
                 for row in range(dim[wid]):
                     x[vio[wid] + row] = wp.nan
             return
-        solve_block(wid, lane, nthreads, False, dim, ld, mio, vio, tpo, dim, L, tile_pattern, x, y, x, x)
+        solve_block(wid, lane, nthreads, False, dim, ld, vio, tpo, dim, L, tile_pattern, x, y, x, x)
 
     return llt_blocked_rcm_solve_metal, llt_blocked_rcm_solve_inplace_metal
 

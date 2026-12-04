@@ -29,9 +29,8 @@ def make_traverse_kernel(dtype):
     def rcm_traverse_in_order_kernel(
         num_blocks: int,
         tol: dtype,  # type: ignore[valid-type]
-        A: wp.array[dtype],  # type: ignore[valid-type]
+        A: wp.array2d[dtype],  # type: ignore[valid-type]
         dims: wp.array[wp.int32],
-        mio: wp.array[wp.int32],
         ld: wp.array[wp.int32],
         vio: wp.array[wp.int32],
         degree: wp.array[wp.int32],
@@ -48,7 +47,6 @@ def make_traverse_kernel(dtype):
             return
         n_b = dims[b]
         vb = vio[b]
-        mb = mio[b]
         stride = ld[b]
         cur = current_level[b]
         count = head[b]
@@ -58,10 +56,10 @@ def make_traverse_kernel(dtype):
             next_lvl = cur + int(1)
             for i in range(n_b):
                 if level[vb + i] == cur:
-                    base = mb + i * stride
+                    base = i * stride
                     for j in range(n_b):
                         if j != i:
-                            av = dtype(wp.abs(A[base + j]))
+                            av = dtype(wp.abs(A[b, base + j]))
                             if av > tol:
                                 if level[vb + j] == int(-1):
                                     level[vb + j] = next_lvl

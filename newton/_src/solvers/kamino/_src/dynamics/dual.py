@@ -2182,7 +2182,7 @@ class DualProblem:
             device=self.device,
         )
 
-    def _apply_dual_preconditioner_to_matrix_metal(self, X: wp.array[wp.float32], capacity: int):
+    def _apply_dual_preconditioner_to_matrix_metal(self, X: wp.array2d[wp.float32], capacity: int):
         """Metal: ``_apply_dual_preconditioner_to_matrix`` looping over the active entries
         (``kernels_metal``; bit-identical, without one thread per capacity entry)."""
         from . import kernels_metal  # noqa: PLC0415
@@ -2191,7 +2191,7 @@ class DualProblem:
         wp.launch(
             kernels_metal.apply_dual_preconditioner_to_matrix_strided,
             dim=(self._size.num_worlds, stride),
-            inputs=[self._data.dim, self._data.mio, self._data.vio, self._data.P, stride, X],
+            inputs=[self._data.dim, self._data.vio, self._data.P, stride, X],
             device=self.device,
         )
 

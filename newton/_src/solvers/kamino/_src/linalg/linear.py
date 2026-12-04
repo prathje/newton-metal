@@ -721,17 +721,13 @@ class LLTBlockedSolver(DirectSolver[ScalarType, IndexType]):
         # use the lane-parallel kernels there (see ``factorize.llt_lanes``).
         return self._dtype == wp.float32 and is_metal(self._device)
 
-    def _lanes_factorize(self, dim: wp.array[IndexType], A: wp.array[ScalarType]) -> None:
+    def _lanes_factorize(self, dim: wp.array[IndexType], A: wp.array2d[ScalarType]) -> None:
         # Metal: one threadgroup per block (``llt_wide_metal``), or one SIMD group per block
         # (``llt_lanes``) when NEWTON_KAMINO_METAL_WIDE_LLT=0.
         if llt_wide_metal.llt_wide_enabled():
-            llt_wide_metal.llt_wide_factorize(
-                num_blocks=self._operator.info.num_blocks, dim=dim, mio=self._operator.info.mio, A=A, L=self._L
-            )
+            llt_wide_metal.llt_wide_factorize(num_blocks=self._operator.info.num_blocks, dim=dim, A=A, L=self._L)
         else:
-            llt_lanes.llt_lanes_factorize(
-                num_blocks=self._operator.info.num_blocks, dim=dim, mio=self._operator.info.mio, A=A, L=self._L
-            )
+            llt_lanes.llt_lanes_factorize(num_blocks=self._operator.info.num_blocks, dim=dim, A=A, L=self._L)
 
     @override
     def _factorize_impl(self, A: wp.array2d[ScalarType]) -> None:
@@ -796,7 +792,6 @@ class LLTBlockedSolver(DirectSolver[ScalarType, IndexType]):
             llt_lanes.llt_lanes_solve(
                 num_blocks=self._operator.info.num_blocks,
                 dim=self._operator.info.dim,
-                mio=self._operator.info.mio,
                 vio=self._operator.info.vio,
                 L=self._L,
                 b=b,
@@ -823,7 +818,6 @@ class LLTBlockedSolver(DirectSolver[ScalarType, IndexType]):
             llt_lanes.llt_lanes_solve_inplace(
                 num_blocks=self._operator.info.num_blocks,
                 dim=self._operator.info.dim,
-                mio=self._operator.info.mio,
                 vio=self._operator.info.vio,
                 L=self._L,
                 y=self._y,

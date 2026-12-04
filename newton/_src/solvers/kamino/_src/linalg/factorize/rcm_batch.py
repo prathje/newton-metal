@@ -663,7 +663,6 @@ def create_rcm_batch_launch(
                 float(tol),
                 A_flat,
                 dims,
-                mio,
                 ld,
                 vio,
                 scratch["degree"],

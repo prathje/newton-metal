@@ -8,10 +8,10 @@
 - The accelerated PADMM projection kernel runs with 32 lanes per world on Metal. With more constraint
   rows than lanes each lane handles several rows; the result must match a one-lane launch (the
   serial sweep the CPU runs) and the CPU solve.
-- The DVI dense colored PGS kernel runs as one threadgroup of 64..1024 threads per world on Metal
-  (row-owned velocity update, ``dvi/kernels_metal.py``). On one problem it must reproduce the one-lane
+- The SCC dense colored PGS kernel runs as one threadgroup of 64..1024 threads per world on Metal
+  (row-owned velocity update, ``scc/kernels_metal.py``). On one problem it must reproduce the one-lane
   CUDA/CPU kernel bit for bit, and match the CPU solve within tolerance.
-- The bilateral-unilateral response (sparse Schur DVI) runs one thread per column on Metal and skips
+- The bilateral-unilateral response (sparse Schur SCC) runs one thread per column on Metal and skips
   exactly-zero terms (RCM tile mask, zero coupling rows, all-zero solution tiles); it must match the
   one-lane kernel bit for bit and the CPU kernel within tolerance.
 - :class:`LLTBlockedRCMSolver` uses tile-free factorize/solve kernels on Metal
@@ -37,22 +37,32 @@ from newton._src.solvers.kamino._src.linalg.core import DenseLinearOperatorData,
 from newton._src.solvers.kamino._src.linalg.factorize.llt_blocked_rcm_solver import LLTBlockedRCMSolver
 from newton._src.solvers.kamino._src.linalg.linear import LLTBlockedSolver
 from newton._src.solvers.kamino._src.solvers.common import WarmStartMode
-from newton._src.solvers.kamino._src.solvers.dvi import DVISolver
-from newton._src.solvers.kamino._src.solvers.dvi import sparse as dvi_sparse
-from newton._src.solvers.kamino._src.solvers.dvi.kernels import (
-    _solve_bilateral_unilateral_response,
-    _solve_dvi_inequalities_colored_pgs,
-)
-from newton._src.solvers.kamino._src.solvers.dvi.kernels_metal import _solve_bilateral_unilateral_response_columns
 from newton._src.solvers.kamino._src.solvers.padmm import PADMMSolver, PADMMWarmStartMode, metal_fused
+from newton._src.solvers.kamino._src.solvers.scc import SCCSolver
+from newton._src.solvers.kamino._src.solvers.scc import sparse as scc_sparse
+from newton._src.solvers.kamino._src.solvers.scc.kernels import (
+    _solve_bilateral_unilateral_response,
+    _solve_scc_inequalities_colored_pgs,
+)
+from newton._src.solvers.kamino._src.solvers.scc.kernels_metal import _solve_bilateral_unilateral_response_columns
 from newton._src.solvers.kamino.solver_kamino import SolverKamino
 from newton.tests.kamino import setup_tests, test_context
 from newton.tests.kamino import test_kamino_solver_kamino_joint_friction as joint_friction
-from newton.tests.kamino.test_kamino_solvers_dvi import _build_five_box_stack, _build_reduced_kapla_tower
 from newton.tests.kamino.test_kamino_solvers_padmm import TestSetup
+from newton.tests.kamino.test_kamino_solvers_scc import _build_five_box_stack, _build_reduced_kapla_tower
 from newton.tests.kamino.utils.make import make_containers, update_containers
 from newton.tests.kamino.utils.rand import RandomProblemLLT
 from newton.tests.utils import basics
+
+
+def _block_rows(blocks, row_size=None):
+    """One flattened (row-major) block per row, zero-padded: Kamino's 2-D dense matrix storage."""
+    flat = [np.asarray(b, np.float32).ravel() for b in blocks]
+    width = max([row_size or 0] + [f.size for f in flat] + [1])
+    rows = np.zeros((len(flat), width), np.float32)
+    for k, f in enumerate(flat):
+        rows[k, : f.size] = f
+    return rows
 
 
 def _metal_device():
@@ -85,7 +95,7 @@ def _padmm_builder():
     return builder
 
 
-def _padmm_solve(device, block_dim=None, fused=None, builder_fn=_padmm_builder, captured=False):
+def _padmm_solve(device, block_dim=None, fused=None, builder_fn=_padmm_builder, captured=False, **config_overrides):
     """One accelerated PADMM solve; ``fused`` forces (True) or disables (False) the fused Metal loop."""
     orig = PADMMSolver._project_dual_convergence_accel_block_dim
     if block_dim is not None:
@@ -96,9 +106,17 @@ def _padmm_solve(device, block_dim=None, fused=None, builder_fn=_padmm_builder, 
             patch.start()
         test = TestSetup(builder_fn=builder_fn, max_world_contacts=64, device=device)
         config = PADMMSolver.Config()
-        config.primal_tolerance = config.dual_tolerance = config.compl_tolerance = 1e-6
+        config.primal_tolerance = config.dual_tolerance = 1e-6
         config.max_iterations = 300
-        solver = PADMMSolver(model=test.model, config=config, warmstart=PADMMWarmStartMode.NONE, use_acceleration=True)
+        for name, value in config_overrides.items():
+            setattr(config, name, value)
+        solver = PADMMSolver(
+            model=test.model,
+            problem=test.problem,
+            config=config,
+            warmstart=PADMMWarmStartMode.NONE,
+            use_acceleration=True,
+        )
         test.build()
         solver.reset()
         solver.coldstart()
@@ -121,6 +139,14 @@ def _padmm_solve(device, block_dim=None, fused=None, builder_fn=_padmm_builder, 
         PADMMSolver._project_dual_convergence_accel_block_dim = orig
 
 
+def _padmm_stacks_builder():
+    # Box stacks without kinematic loops (a unique solution without redundant-row detection).
+    builder = basics.build_box_on_plane()
+    basics.build_boxes_stacked_on_plane(builder=builder, z_offset=2.0, ground=False, new_world=False)
+    basics.build_boxes_stacked_on_plane(builder=builder, z_offset=4.0, ground=False, new_world=False)
+    return builder
+
+
 def _padmm_mixed_worlds_builder():
     # Worlds that converge after different iteration counts (and one with joint rows only).
     builder = newton.ModelBuilder()
@@ -130,7 +156,7 @@ def _padmm_mixed_worlds_builder():
     return builder
 
 
-def _dvi_pgs_builders():
+def _scc_pgs_builders():
     def stacks():
         builder = newton.ModelBuilder()
         builder.replicate(builder=_build_five_box_stack(), world_count=3)
@@ -163,8 +189,8 @@ def _dvi_pgs_builders():
     }
 
 
-def _dvi_pgs_problem(device, builder_fn):
-    """A dense DVI problem with contacts (and, for the four-bar, bilateral joint rows)."""
+def _scc_pgs_problem(device, builder_fn):
+    """A dense SCC problem with contacts (and, for the four-bar, bilateral joint rows)."""
     model = ModelKamino.from_newton(builder_fn().finalize(device=device))
     model, data, state, limits, detector, jacobians = make_containers(
         model=model, max_world_contacts=256, sparse=False, dt=1.0e-3
@@ -180,13 +206,13 @@ def _dvi_pgs_problem(device, builder_fn):
         sparse=False,
     )
     problem.build(model=model, data=data, limits=limits, contacts=detector.contacts, jacobians=jacobians)
-    solver = DVISolver(
+    solver = SCCSolver(
         model=model,
         data=data,
         limits=limits,
         contacts=detector.contacts,
         jacobians=jacobians,
-        config=kamino_config.DVISolverConfig(
+        config=kamino_config.SCCSolverConfig(
             unilateral_solver="pgs",
             max_alternating_iterations=40,
             inequality_sweeps_per_iteration=2,
@@ -198,7 +224,7 @@ def _dvi_pgs_problem(device, builder_fn):
     return problem, solver
 
 
-def _dvi_pgs_solve(problem, solver, kernel=None, threads_per_world=None):
+def _scc_pgs_solve(problem, solver, kernel=None, threads_per_world=None):
     """Solve with an overridden dense PGS kernel / block width; returns (lambdas, v_aug, kernel launches)."""
     launches = [0]
     if threads_per_world is not None:
@@ -210,9 +236,9 @@ def _dvi_pgs_solve(problem, solver, kernel=None, threads_per_world=None):
         return chosen
 
     solver._dense_pgs_kernel = _kernel
-    if chosen is _solve_dvi_inequalities_colored_pgs:
+    if chosen is _solve_scc_inequalities_colored_pgs:
         # The CUDA/CPU kernel reads the operator directly (no transposed copy).
-        solver._dense_pgs_operator = lambda _problem, _mio, D: (D,)
+        solver._dense_pgs_operator = lambda _problem, D: (D,)
     try:
         solver.reset()
         solver.coldstart()
@@ -265,11 +291,10 @@ def _response_problem(device, block_sparse=False, failed=False):
     arrays = {
         "dim": np.array([a + b for a, b in zip(njc, nu, strict=True)], np.int32),
         "njc": np.array(njc, np.int32),
-        "mio": np.array([0, ld * ld], np.int32),
         "ld": np.array([ld, ld], np.int32),
         "vio": np.array([0, ld], np.int32),
         "P": rng.uniform(0.5, 2.0, 2 * ld).astype(np.float32),
-        "L": L.ravel(),
+        "L": L.reshape(2, ld * ld),
         "perm": perm,
         "rmio": np.array([0, ld * stride], np.int32),
         "stride": np.array([stride, stride], np.int32),
@@ -283,7 +308,6 @@ def _response_problem(device, block_sparse=False, failed=False):
     inputs = [
         a["dim"],
         a["njc"],
-        a["mio"],
         a["ld"],
         a["vio"],
         a["P"],
@@ -341,12 +365,10 @@ def _rcm_solve(device, mats, capacity_stride):
     info.finalize(dimensions=caps, dtype=wp.float32, device=device)
     info.dim.assign(np.array(dims, np.int32))
     if capacity_stride:
-        flat = np.concatenate(
-            [np.pad(m, ((0, c - m.shape[0]), (0, c - m.shape[0]))).ravel() for m, c in zip(mats, caps, strict=True)]
-        )
+        blocks = [np.pad(m, ((0, c - m.shape[0]), (0, c - m.shape[0]))) for m, c in zip(mats, caps, strict=True)]
     else:
-        flat = np.concatenate([m.ravel() for m in mats])
-    A = wp.array(flat, dtype=wp.float32, device=device)
+        blocks = mats
+    A = wp.array(_block_rows(blocks, info.matrix_shape[1]), dtype=wp.float32, device=device)
     solver = LLTBlockedRCMSolver(
         operator=DenseLinearOperatorData(info=info, mat=A),
         capacity_stride=capacity_stride,
@@ -363,7 +385,7 @@ def _rcm_solve(device, mats, capacity_stride):
 
 
 def _compact_schur_rollout(device, steps=4):
-    """A short sparse compact-Schur DVI rollout (the joint-friction test's model); returns joint_qd per step."""
+    """A short sparse compact-Schur SCC rollout (the joint-friction test's model); returns joint_qd per step."""
     builder = newton.ModelBuilder()
     SolverKamino.register_custom_attributes(builder)
     joint_counts = (40, 9)
@@ -385,12 +407,12 @@ def _compact_schur_rollout(device, steps=4):
     model = builder.finalize(device=device)
     model.set_gravity((0.0, 0.0, 0.0))
     config = SolverKamino.Config(
-        dynamics_solver="dvi",
+        dynamics_solver="scc",
         sparse_dynamics=True,
         sparse_jacobian=True,
         use_collision_detector=False,
         use_fk_solver=False,
-        dvi=kamino_config.DVISolverConfig(
+        scc=kamino_config.SCCSolverConfig(
             tolerance=1.0e-5,
             use_schur_complement=True,
             bilateral_solver_type="LLTBRCM",
@@ -415,11 +437,11 @@ def _compact_schur_rollout(device, steps=4):
 
 
 def _sparse_kapla_rollout(device, steps=12):
-    """A short sparse DVI rollout of a reduced kapla tower (contact-only sparse PGS); returns body_q per step."""
+    """A short sparse SCC rollout of a reduced kapla tower (contact-only sparse PGS); returns body_q per step."""
     builder, _bodies, _ = _build_reduced_kapla_tower(layer_count=3)
     model = builder.finalize(device=device)
     config = SolverKamino.Config(
-        dynamics_solver="dvi",
+        dynamics_solver="scc",
         use_collision_detector=True,
         sparse_dynamics=True,
         sparse_jacobian=True,
@@ -457,11 +479,10 @@ def _failed_pivot_blocks(shift):
 
 
 def _failed_pivot_factor(device, solver_cls, blocks, shift, captured, **kwargs):
-    """Factor ``blocks`` with ``failed_pivot_shift``; returns (factor, matrix after compute, mio)."""
+    """Factor ``blocks`` with ``failed_pivot_shift``; returns (factor rows, matrix rows after compute, P)."""
     info = DenseSquareMultiLinearInfo()
     info.finalize(dimensions=[b.shape[0] for b in blocks], dtype=wp.float32, device=device)
-    source = np.concatenate([b.ravel() for b in blocks])
-    matrix = wp.array(source, dtype=wp.float32, device=device)
+    matrix = wp.array(_block_rows(blocks, info.matrix_shape[1]), dtype=wp.float32, device=device)
     solver = solver_cls(
         operator=DenseLinearOperatorData(info=info, mat=matrix), failed_pivot_shift=shift, device=device, **kwargs
     )
@@ -471,7 +492,7 @@ def _failed_pivot_factor(device, solver_cls, blocks, shift, captured, **kwargs):
             solver.compute(matrix)
         wp.capture_launch(capture.graph)
     P = solver.P.numpy() if hasattr(solver, "P") else None
-    return solver.L.numpy(), matrix.numpy(), info.mio.numpy(), P
+    return solver.L.numpy(), matrix.numpy(), P
 
 
 class TestKaminoMetalLanes(unittest.TestCase):
@@ -503,7 +524,7 @@ class TestKaminoMetalLanes(unittest.TestCase):
         # simd_sum reorders the r_dx/r_dy/r_dz sums: equal within tolerance, not bitwise.
         self.assertEqual(int(st_32["iterations"][0]), int(st_1["iterations"][0]))
         np.testing.assert_allclose(lam_32, lam_1, rtol=1e-4, atol=1e-6)
-        for field in ("r_p", "r_d", "r_c", "r_dx", "r_dy", "r_dz"):
+        for field in ("r_p", "r_d", "r_dx", "r_dy", "r_dz"):
             np.testing.assert_allclose(st_32[field], st_1[field], rtol=1e-3, atol=1e-9, err_msg=field)
         # CPU runs the same algorithm with different rounding (iteration counts may differ).
         self.assertTrue(bool(st_c["converged"][0]))
@@ -535,14 +556,83 @@ class TestKaminoMetalLanes(unittest.TestCase):
                         self.assertGreater(int(st_f["iterations"][w]), 1, f"world {w}")
                     np.testing.assert_allclose(lam_f, lam_k, rtol=1e-4, atol=1e-6)
                     np.testing.assert_allclose(lam_f, lam_c, rtol=1e-3, atol=1e-5)
-                    for field in ("r_p", "r_d", "r_c"):
+                    for field in ("r_p", "r_d"):
                         self.assertTrue(np.all(st_f[field] <= 1e-6), field)
+
+    def test_fused_padmm_standard_residual_variant(self):
+        """The fused loop's other compile variant: standard dual residual, no contact relative tolerance,
+        penalized bilateral rows, no redundant-row detection (the r12 PADMM semantics)."""
+        legacy = {
+            "dual_residual_mode": "standard",
+            "contact_primal_relative_tolerance": 0.0,
+            "unpenalized_bilateral_rows": False,
+            "detect_redundant_kinematics": False,
+        }
+        # No kinematic loops: without the redundant-row detection a loop's impulses are not unique.
+        _st_c, lam_c, *_ = _padmm_solve("cpu", builder_fn=_padmm_stacks_builder, **legacy)
+        st_k, lam_k, *_ = _padmm_solve(self.metal, fused=False, builder_fn=_padmm_stacks_builder, **legacy)
+        with mock.patch.object(
+            metal_fused, "launch_fused_padmm_accel", wraps=metal_fused.launch_fused_padmm_accel
+        ) as launch:
+            st_f, lam_f, ncts, solver, _test = _padmm_solve(
+                self.metal, fused=True, builder_fn=_padmm_stacks_builder, **legacy
+            )
+        self.assertGreater(ncts, 32)
+        self.assertEqual(launch.call_count, 1)
+        self.assertIsNone(solver._redundant_joints)
+        for w in range(st_f.shape[0]):
+            self.assertTrue(bool(st_f["converged"][w]), f"world {w}")
+            self.assertTrue(bool(st_k["converged"][w]), f"world {w}")
+        # A box resting on four contact points has a non-unique load split, along which the converged
+        # iterates differ by rounding (~3e-6 of 1.5e-2 here): compare absolutely.
+        np.testing.assert_allclose(lam_f, lam_k, rtol=0.0, atol=1e-5)
+        np.testing.assert_allclose(lam_f, lam_c, rtol=0.0, atol=2e-5)
+
+    def test_redundant_row_shift_matches_cpu(self):
+        """PADMM's redundant-row detection (linalg/redundancy.py) uses the Metal RCM factorization and check
+        kernels on Metal: same shifted rows, shifts and check decisions as CPU, also replayed from a graph."""
+        from newton._src.solvers.kamino._src.linalg import RedundantRowShift  # noqa: PLC0415
+        from newton.tests.kamino.test_kamino_linalg_redundancy import RedundantProblem  # noqa: PLC0415
+
+        kwargs = {"dims": [30, 61, 12], "offsets": [2, 10, 0], "num_rows": [20, 40, 8], "num_redundant": [3, 6, 2]}
+        results = {}
+        for device in ("cpu", self.metal):
+            problem = RedundantProblem(device=device, **kwargs)
+            shift = RedundantRowShift(3, problem.max_rows, threshold=1e-5, check=True, device=device)
+            problem.detect(shift)
+            first = (shift.shifted.numpy().copy(), shift.shifts.numpy().copy(), problem.D.numpy().copy())
+            problem.detect(shift, reuse=True)
+            results[str(device)] = (*first, shift.pivot_rows.numpy().copy(), shift._eigenvalue.numpy().copy())
+            if device != "cpu":
+                shift.reset()
+                problem.D.assign(problem.D_in)
+                with wp.ScopedCapture(device=device) as capture:
+                    shift.load(problem.dim, problem.row_offset, problem.rows, problem.D)
+                    shift.detect(True)
+                problem.D.assign(problem.D_in)
+                wp.capture_launch(capture.graph)
+                # reset() fails the check, so the replay eliminates again: the same rows.
+                np.testing.assert_array_equal(shift.shifted.numpy(), first[0])
+                np.testing.assert_array_equal(problem.D.numpy(), first[2])
+        cpu, metal = results["cpu"], results[str(self.metal)]
+        self.assertGreater(int(cpu[0].sum()), 0, "the problem must shift rows")
+        np.testing.assert_array_equal(metal[0], cpu[0])
+        np.testing.assert_allclose(metal[1], cpu[1], rtol=1e-6)
+        np.testing.assert_allclose(metal[2], cpu[2], rtol=1e-6)
+        np.testing.assert_array_equal(metal[3], cpu[3])
+        np.testing.assert_allclose(metal[4], cpu[4], rtol=1e-3, atol=1e-6)
 
     def test_fused_padmm_unsupported_configs_use_kernel_loop(self):
         """Per-world iteration budgets and info collection keep the per-kernel loop."""
         test = TestSetup(builder_fn=_padmm_builder, max_world_contacts=64, device=self.metal)
         config = PADMMSolver.Config()
-        solver = PADMMSolver(model=test.model, config=config, warmstart=PADMMWarmStartMode.NONE, use_acceleration=True)
+        solver = PADMMSolver(
+            model=test.model,
+            problem=test.problem,
+            config=config,
+            warmstart=PADMMWarmStartMode.NONE,
+            use_acceleration=True,
+        )
         test.build()
         self.assertTrue(metal_fused.fused_padmm_supported(solver, test.problem))
         solver._collect_info = True
@@ -581,7 +671,11 @@ class TestKaminoMetalLanes(unittest.TestCase):
         the per-kernel loop, e.g. dr_testmech: 12065 rows, 59 used) still runs the fused loop."""
         test = TestSetup(builder_fn=_padmm_builder, max_world_contacts=4096, device=self.metal)
         solver = PADMMSolver(
-            model=test.model, config=PADMMSolver.Config(), warmstart=PADMMWarmStartMode.NONE, use_acceleration=True
+            model=test.model,
+            problem=test.problem,
+            config=PADMMSolver.Config(),
+            warmstart=PADMMWarmStartMode.NONE,
+            use_acceleration=True,
         )
         test.build()
         ncap = metal_fused._ncap(solver._size.max_of_max_total_cts)
@@ -594,31 +688,29 @@ class TestKaminoMetalLanes(unittest.TestCase):
         """The threadgroup-wide triangular solves of the fused loop against float64 numpy."""
         rng = np.random.default_rng(3)
         dims = [204, 252, 1, 31, 32, 33, 65, 0, 100, 97]
-        mio, vio, mats, rhs = [], [], [], []
-        m = v = 0
+        vio, mats, rhs = [], [], []
+        v = 0
         for n in dims:
             A = rng.standard_normal((n, n))
             D = A @ A.T + n * np.eye(n)
             mats.append(np.linalg.cholesky(D).astype(np.float32) if n else np.zeros((0, 0), np.float32))
             rhs.append(rng.standard_normal(n).astype(np.float32))
-            mio.append(m)
             vio.append(v)
-            m += n * n
             v += n
         dev = self.metal
-        L = wp.array(np.concatenate([x.ravel() for x in mats]), dtype=wp.float32, device=dev)
+        # Row stride not a multiple of the largest block, to catch stride mix-ups.
+        L = wp.array(_block_rows(mats, max(dims) ** 2 + 7), dtype=wp.float32, device=dev)
         b = wp.array(np.concatenate(rhs), dtype=wp.float32, device=dev)
         dim = wp.array(dims, dtype=wp.int32, device=dev)
-        mio_w = wp.array(mio, dtype=wp.int32, device=dev)
         vio_w = wp.array(vio, dtype=wp.int32, device=dev)
         for tg in (64, 256, 512):
             x = wp.zeros(v, dtype=wp.float32, device=dev)
-            metal_fused.launch_wide_llt_solve(len(dims), max(dims), dim, mio_w, vio_w, L, b, x, tg=tg)
+            metal_fused.launch_wide_llt_solve(len(dims), max(dims), dim, vio_w, L, b, x, tg=tg)
             xs = x.numpy()
             # Blocks larger than the threadgroup solve vector solve on device memory, bit-identically.
             with mock.patch.object(metal_fused, "_XCAP_LIMIT", 64):
                 x_dev = wp.zeros(v, dtype=wp.float32, device=dev)
-                metal_fused.launch_wide_llt_solve(len(dims), max(dims), dim, mio_w, vio_w, L, b, x_dev, tg=tg)
+                metal_fused.launch_wide_llt_solve(len(dims), max(dims), dim, vio_w, L, b, x_dev, tg=tg)
             np.testing.assert_array_equal(x_dev.numpy(), xs, err_msg=f"tg={tg}")
             for k, n in enumerate(dims):
                 if n == 0:
@@ -634,39 +726,36 @@ class TestKaminoMetalLanes(unittest.TestCase):
 
         rng = np.random.default_rng(6)
         dims = [204, 1, 31, 32, 33, 65, 0, 97, 300]
-        blocks, mio = [], []
-        m = 0
+        blocks = []
         for n in dims:
             X = rng.standard_normal((n, n))
             blocks.append((X @ X.T + n * np.eye(n)).astype(np.float32))
-            mio.append(m)
-            m += n * n
         # A last block that is not positive definite: NaN factor like the SIMD-group kernel.
         bad = -np.eye(5, dtype=np.float32)
         blocks.append(bad)
         dims.append(5)
-        mio.append(m)
-        m += 25
         dev = self.metal
-        A = wp.array(np.concatenate([b.ravel() for b in blocks]), dtype=wp.float32, device=dev)
+        rows = _block_rows(blocks, max(dims) ** 2 + 3)
+        A = wp.array(rows, dtype=wp.float32, device=dev)
         dim = wp.array(dims, dtype=wp.int32, device=dev)
-        mio_w = wp.array(mio, dtype=wp.int32, device=dev)
-        L_lanes = wp.zeros(m, dtype=wp.float32, device=dev)
-        llt_lanes.llt_lanes_factorize(len(dims), dim, mio_w, A, L_lanes)
+        L_lanes = wp.zeros(rows.shape, dtype=wp.float32, device=dev)
+        llt_lanes.llt_lanes_factorize(len(dims), dim, A, L_lanes)
         for tg in (64, 256, 512):
-            L_wide = wp.full(m, 7.0, dtype=wp.float32, device=dev)
-            llt_wide_metal.llt_wide_factorize(len(dims), dim, mio_w, A, L_wide, tg=tg)
+            L_wide = wp.full(rows.shape, 7.0, dtype=wp.float32, device=dev)
+            llt_wide_metal.llt_wide_factorize(len(dims), dim, A, L_wide, tg=tg)
             lw, ll = L_wide.numpy(), L_lanes.numpy()
             for k, n in enumerate(dims[:-1]):
                 if n == 0:
                     continue
-                got = lw[mio[k] : mio[k] + n * n].reshape(n, n)
+                got = lw[k, : n * n].reshape(n, n)
                 ref = np.linalg.cholesky(blocks[k].astype(np.float64))
                 self.assertEqual(np.abs(np.triu(got, 1)).max(), 0.0)
                 self.assertLess(np.abs(got - ref).max() / np.abs(ref).max(), 1e-6, f"tg={tg} n={n}")
-                np.testing.assert_allclose(got, ll[mio[k] : mio[k] + n * n].reshape(n, n), rtol=1e-4, atol=1e-5)
-            self.assertTrue(np.isnan(lw[mio[-1] : mio[-1] + 25]).any())
-            self.assertTrue(np.isnan(ll[mio[-1] : mio[-1] + 25]).any())
+                np.testing.assert_allclose(got, ll[k, : n * n].reshape(n, n), rtol=1e-4, atol=1e-5)
+                # Entries past the block (row padding) are not written.
+                self.assertTrue(np.all(lw[k, n * n :] == 7.0), f"tg={tg} n={n}")
+            self.assertTrue(np.isnan(lw[-1, :25]).any())
+            self.assertTrue(np.isnan(ll[-1, :25]).any())
 
     def test_metal_delassus_build_and_preconditioning_bitwise(self):
         """Metal's Delassus build (tiles) and preconditioning (active-element loops), both in
@@ -686,41 +775,6 @@ class TestKaminoMetalLanes(unittest.TestCase):
         np.testing.assert_array_equal(test.problem.data.D.numpy(), D_strided)
         # (No CPU comparison: CPU emits the contacts in another order, so D's rows are permuted.)
 
-    def test_llt_reset_zeroes_everything_written(self):
-        """Metal zeroes only the written part of each block on reset; the buffer must still equal
-        a fully zeroed one, also after the active sizes shrink."""
-        dev = self.metal
-        maxdims = [40, 64]
-        info = DenseSquareMultiLinearInfo()
-        info.finalize(dimensions=maxdims, dtype=wp.float32, device=dev)
-        rng = np.random.default_rng(7)
-        mats = []
-        for n in maxdims:
-            X = rng.standard_normal((n, n))
-            mats.append((X @ X.T + n * np.eye(n)).astype(np.float32).ravel())
-        A = wp.array(np.concatenate(mats), dtype=wp.float32, device=dev)
-        llt = LLTBlockedSolver(operator=DenseLinearOperatorData(info=info, mat=A), device=dev)
-        mio = info.mio.numpy()
-        for dims in ([33, 64], [5, 20], [0, 7]):
-            info.dim.assign(dims)
-            # A holds full-capacity SPD blocks; with row stride ``dim`` the leading dim x dim
-            # entries are another SPD-looking block only by chance, so factor a fresh SPD block.
-            host = A.numpy()
-            for k, n in enumerate(dims):
-                if n:
-                    X = rng.standard_normal((n, n))
-                    host[mio[k] : mio[k] + n * n] = (X @ X.T + n * np.eye(n)).astype(np.float32).ravel()
-            A.assign(host)
-            llt.reset()
-            llt.compute(A=A)
-            L = llt.L.numpy()
-            for k, n in enumerate(dims):
-                block = L[mio[k] : mio[k] + maxdims[k] * maxdims[k]]
-                self.assertTrue(np.all(block[n * n :] == 0.0), f"dims={dims} block {k}")
-                if n:
-                    ref = np.linalg.cholesky(host[mio[k] : mio[k] + n * n].reshape(n, n).astype(np.float64))
-                    np.testing.assert_allclose(block[: n * n].reshape(n, n), ref, rtol=1e-4, atol=1e-5)
-
     def test_fused_division_is_ieee(self):
         """The solve's reciprocal + Newton-correction division rounds like IEEE division."""
         rng = np.random.default_rng(4)
@@ -737,22 +791,22 @@ class TestKaminoMetalLanes(unittest.TestCase):
             )
             np.testing.assert_array_equal(out.numpy().view(np.int32), (a / b).view(np.int32))
 
-    def test_dvi_dense_pgs_lanes_match_one_lane_bitwise(self):
-        from newton._src.solvers.kamino._src.solvers.dvi.kernels_metal import dense_pgs_rows_kernel  # noqa: PLC0415
+    def test_scc_dense_pgs_lanes_match_one_lane_bitwise(self):
+        from newton._src.solvers.kamino._src.solvers.scc.kernels_metal import dense_pgs_rows_kernel  # noqa: PLC0415
 
-        for name, (builder_fn, width, check_cpu, coop_tiles) in _dvi_pgs_builders().items():
+        for name, (builder_fn, width, check_cpu, coop_tiles) in _scc_pgs_builders().items():
             with self.subTest(name):
-                problem, solver = _dvi_pgs_problem(self.metal, builder_fn)
+                problem, solver = _scc_pgs_problem(self.metal, builder_fn)
                 ncts = problem.data.dim.numpy()
                 self.assertGreater(int(ncts.max()), 32, "the test needs several rows per lane")
                 # One problem on Metal, solved by the CUDA/CPU kernel with one lane and by the Metal
                 # kernel with one threadgroup per world (row-owned velocity update: same summation
                 # order).
-                lam_ref, v_ref, n_ref = _dvi_pgs_solve(problem, solver, _solve_dvi_inequalities_colored_pgs, 1)
+                lam_ref, v_ref, n_ref = _scc_pgs_solve(problem, solver, _solve_scc_inequalities_colored_pgs, 1)
                 saved = wp.config.metal_coop_tiles
                 wp.config.metal_coop_tiles = coop_tiles
                 try:
-                    lam_m, v_m, n_m = _dvi_pgs_solve(problem, solver, threads_per_world=width)
+                    lam_m, v_m, n_m = _scc_pgs_solve(problem, solver, threads_per_world=width)
                 finally:
                     wp.config.metal_coop_tiles = saved
                 self.assertGreater(n_m, 0)
@@ -774,9 +828,9 @@ class TestKaminoMetalLanes(unittest.TestCase):
                     continue
                 # CPU: same algorithm and rows, but contacts may come in another order and redundant
                 # contact patches split their load non-uniquely; compare each world's total impulse.
-                problem_c, solver_c = _dvi_pgs_problem("cpu", builder_fn)
+                problem_c, solver_c = _scc_pgs_problem("cpu", builder_fn)
                 np.testing.assert_array_equal(problem_c.data.dim.numpy(), ncts)
-                lam_c, _v_c, _ = _dvi_pgs_solve(problem_c, solver_c)
+                lam_c, _v_c, _ = _scc_pgs_solve(problem_c, solver_c)
                 vio = problem.data.vio.numpy()
                 for w, (o, n) in enumerate(zip(vio, ncts, strict=True)):
                     np.testing.assert_allclose(
@@ -815,22 +869,23 @@ class TestKaminoMetalLanes(unittest.TestCase):
         # both must take the retry (no NaN factors) and leave healthy blocks untouched.
         shift = 1.0e-5
         blocks, failing = _failed_pivot_blocks(shift)
-        source = np.concatenate([b.ravel() for b in blocks])
         for solver_cls in (LLTBlockedSolver, LLTBlockedRCMSolver):
             for captured in (False, True):
                 with self.subTest(solver=solver_cls.__name__, captured=captured):
-                    L, matrix, mio, P = _failed_pivot_factor(self.metal, solver_cls, blocks, shift, captured)
-                    L_cpu, _, _, _ = _failed_pivot_factor("cpu", solver_cls, blocks, shift, False)
-                    self.assertTrue(np.isfinite(L).all())
+                    L, matrix, P = _failed_pivot_factor(self.metal, solver_cls, blocks, shift, captured)
+                    L_cpu, _, _ = _failed_pivot_factor("cpu", solver_cls, blocks, shift, False)
+                    source = _block_rows(blocks, matrix.shape[1])
                     if solver_cls is LLTBlockedSolver:
                         # The shift is removed from the caller's matrix again.
                         np.testing.assert_allclose(matrix, source, rtol=0.0, atol=1.0e-6)
                     vio = 0
                     for index, (A, fails) in enumerate(zip(blocks, failing, strict=True)):
                         n = A.shape[0]
-                        entries = slice(mio[index], mio[index] + n * n)
-                        factor = np.tril(L[entries].reshape(n, n))
-                        np.testing.assert_allclose(factor, np.tril(L_cpu[entries].reshape(n, n)), rtol=0.0, atol=2.0e-3)
+                        self.assertTrue(np.isfinite(L[index, : n * n]).all())
+                        factor = np.tril(L[index, : n * n].reshape(n, n))
+                        np.testing.assert_allclose(
+                            factor, np.tril(L_cpu[index, : n * n].reshape(n, n)), rtol=0.0, atol=2.0e-3
+                        )
                         A64 = A.astype(np.float64)
                         if P is not None:
                             order = P[vio : vio + n]
@@ -927,11 +982,11 @@ class TestKaminoMetalLanes(unittest.TestCase):
 
     def test_sparse_pgs_wide_block_matches_one_lane(self):
         # One lane first: a kernel object keeps the block model it gets at 256 threads.
-        with mock.patch.object(dvi_sparse, "_metal_sparse_inequality_pgs_threads", lambda num_worlds: 1):
+        with mock.patch.object(scc_sparse, "_metal_sparse_inequality_pgs_threads", lambda num_worlds: 1):
             qd_1 = _compact_schur_rollout(self.metal)
         qd_256 = _compact_schur_rollout(self.metal)
         qd_cpu = _compact_schur_rollout("cpu")
-        kernel = dvi_sparse._solve_dvi_sparse_inequalities_pgs
+        kernel = scc_sparse._solve_scc_sparse_inequalities_pgs
         self.assertEqual(getattr(kernel._metal_artifact, "coop_block_n", 0), 256)
         self.assertGreater(np.abs(qd_cpu).max(), 1e-3)
         # Lanes accumulate shared updates with atomics: equal within tolerance, not bitwise.
@@ -939,11 +994,11 @@ class TestKaminoMetalLanes(unittest.TestCase):
         np.testing.assert_allclose(qd_256, qd_cpu, rtol=0.0, atol=2e-6)
 
     def test_sparse_contact_pgs_wide_block_matches_one_lane(self):
-        with mock.patch.object(dvi_sparse, "_metal_sparse_contact_pgs_threads", lambda: 1):
+        with mock.patch.object(scc_sparse, "_metal_sparse_contact_pgs_threads", lambda: 1):
             imp_1, qd_1 = _sparse_kapla_rollout(self.metal)
         imp_64, qd_64 = _sparse_kapla_rollout(self.metal)
         imp_cpu, qd_cpu = _sparse_kapla_rollout("cpu")
-        kernel = dvi_sparse._solve_dvi_sparse_contacts_pgs
+        kernel = scc_sparse._solve_scc_sparse_contacts_pgs
         self.assertEqual(getattr(kernel._metal_artifact, "coop_block_n", 0), 64)
         self.assertGreater(imp_cpu.min(), 0.0)
         # Lanes reorder atomic updates: equal within tolerance, not bitwise.

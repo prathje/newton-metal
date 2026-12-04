@@ -647,11 +647,13 @@ class SCCSolver:
             elif self._use_schur_complement:
                 self._data.state.allocate_dense_projection(self._size)
             if not problem.sparse and is_metal(self.device):
-                size = problem.data.D.size
+                rows, cols = problem.data.D.shape
                 if self._data.state.projected_D is not None:
-                    size = max(size, self._data.state.projected_D.size)
-                if self._metal_pgs_transposed is None or self._metal_pgs_transposed.size < size:
-                    self._metal_pgs_transposed = wp.empty(size, dtype=wp.float32, device=self.device)
+                    rows = max(rows, self._data.state.projected_D.shape[0])
+                    cols = max(cols, self._data.state.projected_D.shape[1])
+                transposed = self._metal_pgs_transposed
+                if transposed is None or transposed.shape[0] < rows or transposed.shape[1] < cols:
+                    self._metal_pgs_transposed = wp.empty((rows, cols), dtype=wp.float32, device=self.device)
 
     def _launch_colored_pgs(
         self,
@@ -1044,7 +1046,7 @@ class SCCSolver:
         wp.launch(
             kernel=_transpose_dense_world_blocks,
             dim=(self._size.num_worlds, n * n),
-            inputs=[problem.data.dim, mio, D, D_t],
+            inputs=[problem.data.dim, D, D_t],
             device=self.device,
         )
         return (D, D_t)

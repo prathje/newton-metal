@@ -41,28 +41,26 @@ def metal_stride(num_worlds: int, capacity: int, total_threads: int = 1 << 18, m
 def apply_dual_preconditioner_to_matrix_strided(
     # Inputs:
     problem_dim: wp.array[wp.int32],
-    problem_mio: wp.array[wp.int32],
     problem_vio: wp.array[wp.int32],
     problem_P: wp.array[wp.float32],
     stride: wp.int32,
     # Outputs:
-    X: wp.array[wp.float32],
+    X: wp.array2d[wp.float32],
 ):
     """``_apply_dual_preconditioner_to_matrix`` with ``stride`` threads per world looping over the matrix."""
     wid, lane = wp.tid()
     ncts = problem_dim[wid]
     if ncts == 0:
         return
-    mio = problem_mio[wid]
     vio = problem_vio[wid]
     for tid in range(lane, ncts * ncts, stride):
         i = tid // ncts
         j = tid % ncts
-        m_ij = mio + ncts * i + j
-        X_ij = X[m_ij]
+        m_ij = ncts * i + j
+        X_ij = X[wid, m_ij]
         P_i = problem_P[vio + i]
         P_j = problem_P[vio + j]
-        X[m_ij] = P_i * (P_j * X_ij)
+        X[wid, m_ij] = P_i * (P_j * X_ij)
 
 
 ###
@@ -77,7 +75,7 @@ using namespace metal;
 #define BCH 8                  // bodies per chunk staged in threadgroup memory
 #define RW (6 * BCH)           // floats per staged row chunk
 
-struct DelassusParams { int tiles_per_world; int groups_per_world; int max_tiles_1d; int pad; };
+struct DelassusParams { int tiles_per_world; int groups_per_world; int max_tiles_1d; int ldj; int ldd; int pad0; int pad1; int pad2; };
 
 // D[i, j] = sum_k inv_m_k dot(Jv_ik, Jv_jk) + dot(Jw_ik, inv_I_k Jw_jk) for i <= j, mirrored,
 // exactly as build_delassus_elementwise_dense (same operations, bodies in the same order).
@@ -86,12 +84,10 @@ struct DelassusParams { int tiles_per_world; int groups_per_world; int max_tiles
 kernel void kamino_build_delassus_tiled(device const int* bodies_offset [[buffer(0)]],
                                         device const float* inv_m [[buffer(1)]],
                                         device const float* inv_I [[buffer(2)]],
-                                        device const int* J_off [[buffer(3)]],
-                                        device const float* J [[buffer(4)]],
-                                        device const int* dims [[buffer(5)]],
-                                        device const int* mios [[buffer(6)]],
-                                        device float* D [[buffer(7)]],
-                                        constant DelassusParams& p [[buffer(8)]],
+                                        device const float* J [[buffer(3)]],
+                                        device const int* dims [[buffer(4)]],
+                                        device float* D [[buffer(5)]],
+                                        constant DelassusParams& p [[buffer(6)]],
                                         uint tgid [[threadgroup_position_in_grid]],
                                         uint t [[thread_index_in_threadgroup]])
 {
@@ -106,8 +102,9 @@ kernel void kamino_build_delassus_tiled(device const int* bodies_offset [[buffer
     const int bio = bodies_offset[w];
     const int nb = bodies_offset[w + 1] - bio;
     const int nbd = 6 * nb;
-    const long cj = J_off[w];
-    const long dm = mios[w];
+    // World w is row w of the 2-D Jacobian / Delassus storage (row strides p.ldj / p.ldd).
+    const long cj = (long)w * p.ldj;
+    const long dm = (long)w * p.ldd;
     const int nt = (n + 31) / 32;
     const int ntiles = nt * (nt + 1) / 2;
     for (int tile = g; tile < ntiles; tile += p.groups_per_world) {
@@ -180,10 +177,19 @@ def _msl_slice(arr):
     return BufferSlice(buf, off)
 
 
-def build_delassus_tiled(
-    num_worlds, max_dim, bodies_offset, inv_m, inv_I, J_off, J, dim, mio, D, total_groups: int = 2048
-) -> None:
-    """Metal: the dense Delassus build in 32x32 tiles (``kamino_build_delassus_tiled``)."""
+def _row_stride(arr) -> int:
+    if arr.ndim != 2 or arr.strides[1] != 4 or arr.strides[0] % 4 != 0:
+        raise ValueError(
+            f"Kamino tiled Delassus build: expected 2-D float32 rows with unit inner stride, got {arr.strides}"
+        )
+    return arr.strides[0] // 4
+
+
+def build_delassus_tiled(num_worlds, max_dim, bodies_offset, inv_m, inv_I, J, dim, D, total_groups: int = 2048) -> None:
+    """Metal: the dense Delassus build in 32x32 tiles (``kamino_build_delassus_tiled``).
+
+    ``J`` and ``D`` are the 2-D per-world storages (world ``w`` in row ``w``).
+    """
     import struct  # noqa: PLC0415
 
     from warp._src.metal_dispatch import get_dispatcher  # noqa: PLC0415
@@ -197,45 +203,11 @@ def build_delassus_tiled(
     nt = (int(max_dim) + 31) // 32
     max_tiles = nt * (nt + 1) // 2
     groups = max(1, min(max_tiles, total_groups // max(num_worlds, 1)))
-    params = struct.pack("<4i", max_tiles, groups, nt, 0)
+    params = struct.pack("<8i", max_tiles, groups, nt, _row_stride(J), _row_stride(D), 0, 0, 0)
     disp.dispatch(
         pso,
-        [_msl_slice(a) for a in (bodies_offset, inv_m, inv_I, J_off, J, dim, mio, D)] + [(params, len(params))],
+        [_msl_slice(a) for a in (bodies_offset, inv_m, inv_I, J, dim, D)] + [(params, len(params))],
         (256 * groups * num_worlds, 1, 1),
         (256, 1, 1),
-        binding_modes=["r", "r", "r", "r", "r", "r", "r", "rw", None],
+        binding_modes=["r", "r", "r", "r", "r", "rw", None],
     )
-
-
-###
-# Zeroing only the written part of per-world dense blocks
-###
-
-
-@wp.kernel
-def zero_written_blocks(
-    dim: wp.array[wp.int32],
-    mio: wp.array[wp.int32],
-    stride: wp.int32,
-    extent: wp.array[wp.int32],
-    X: wp.array[wp.float32],
-):
-    """Zero ``X[mio[w] : mio[w] + e * e]`` with ``e = max(extent[w], dim[w])`` and record ``e``.
-
-    Every writer of a world's block writes inside ``[0, dim^2)`` (row stride ``dim``), so
-    ``extent`` (the largest ``dim`` since allocation) bounds everything ever written: the
-    result equals zeroing the whole capacity. All threads of a world store the same ``e``.
-    """
-    wid, lane = wp.tid()
-    e = wp.max(extent[wid], dim[wid])
-    m0 = mio[wid]
-    for k in range(lane, e * e, stride):
-        X[m0 + k] = 0.0
-    if lane == 0:
-        extent[wid] = e
-
-
-def zero_written(num_worlds: int, max_dim: int, dim, mio, extent, X) -> None:
-    """Metal: zero the written part of each world's dense ``max_dim``-capacity block of ``X``."""
-    stride = metal_stride(num_worlds, max_dim * max_dim)
-    wp.launch(zero_written_blocks, dim=(num_worlds, stride), inputs=[dim, mio, stride, extent, X], device=X.device)
