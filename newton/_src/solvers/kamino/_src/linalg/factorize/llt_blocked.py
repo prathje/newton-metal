@@ -7,6 +7,8 @@ from functools import cache
 
 import warp as wp
 
+from ......utils.device import is_metal
+from . import llt_lanes
 from ._array_ptr import get_float32_array_offset_ptr
 from ._tile_builtins import (
     HAS_TILE_MATMUL_LEFT_TRANSPOSE_UPDATE,
@@ -389,7 +391,20 @@ def llt_blocked_factorize(
         num_blocks: The number of matrix blocks to process.
         block_dim: The dimension of the thread block to use for the kernel launch.
     """
+    if _use_metal_lanes(A, L):
+        llt_lanes.llt_lanes_factorize(num_blocks, dim, A, L)
+        return
     wp.launch_tiled(kernel=kernel, dim=num_blocks, inputs=[dim, A, L], block_dim=block_dim, device=A.device)
+
+
+def _use_metal_lanes(*arrays) -> bool:
+    """Whether a launcher runs the lane-parallel kernels of :mod:`.llt_lanes` instead of the tile kernels.
+
+    The tile kernels build their views from row views of the 2-D storage, which Warp's Metal backend
+    cannot pass to native snippets; on Metal the float32 launchers use :mod:`.llt_lanes` (the kernels
+    :class:`LLTBlockedSolver` uses there), whatever ``kernel`` and ``block_dim`` say.
+    """
+    return is_metal(arrays[0].device) and all(a.dtype == wp.float32 for a in arrays)
 
 
 def llt_blocked_solve(
@@ -420,6 +435,9 @@ def llt_blocked_solve(
         num_blocks: The number of matrix blocks to process.
         block_dim: The dimension of the thread block to use for the kernel launch.
     """
+    if _use_metal_lanes(L, b):
+        llt_lanes.llt_lanes_solve(num_blocks, dim, vio, L, b, y, x)
+        return
     wp.launch_tiled(kernel=kernel, dim=num_blocks, inputs=[dim, vio, L, b, y, x], block_dim=block_dim, device=L.device)
 
 
@@ -448,4 +466,7 @@ def llt_blocked_solve_inplace(
         num_blocks: The number of matrix blocks to process.
         block_dim: The dimension of the thread block to use for the kernel launch.
     """
+    if _use_metal_lanes(L, x):
+        llt_lanes.llt_lanes_solve_inplace(num_blocks, dim, vio, L, y, x)
+        return
     wp.launch_tiled(kernel=kernel, dim=num_blocks, inputs=[dim, vio, L, y, x], block_dim=block_dim, device=L.device)

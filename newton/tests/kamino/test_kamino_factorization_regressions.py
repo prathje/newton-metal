@@ -36,6 +36,9 @@ class TestKaminoFactorReset(NewtonTestCase):
         """Clear active factor entries without changing unused storage."""
         for device in wp.get_devices():
             for dtype in (wp.float16, wp.float32, wp.float64):
+                if dtype == wp.float64 and getattr(device, "is_metal", False):
+                    # Metal has no fp64 storage; Warp rejects float64 kernels there loudly.
+                    continue
                 for itype in (wp.int16, wp.int32, wp.int64):
                     for solver_type in (LLTSequentialSolver, LLTBlockedSolver):
                         with self.subTest(device=device, dtype=dtype, itype=itype, solver=solver_type.__name__):
