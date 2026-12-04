@@ -162,5 +162,34 @@ add_function_test(
 )
 
 
+def test_metal_body_inertia_matches_cpu(test, device):
+    """Inertia validation (float64 eigensolver, CPU copy on Metal) and the float64 body inverses
+    (software fp64 on Metal) give the CPU's model arrays bit for bit, also at extreme scales."""
+    import newton  # noqa: PLC0415
+
+    rng = np.random.default_rng(3)
+    builder = newton.ModelBuilder()
+    for k, scale in enumerate((1.0, 1e-20, 1e20, 1.0, 3.0)):
+        G = rng.standard_normal((3, 3))
+        inertia = (G @ G.T + 0.1 * np.eye(3)) * scale
+        if k == 3:
+            inertia[2, 2] = -1.0  # needs a correction
+        builder.add_body(mass=float(1.0 + k), inertia=wp.mat33(*inertia.astype(np.float32).ravel()))
+    models = {}
+    for dev in ("cpu", device):
+        with contextlib.suppress(Warning):
+            models[str(dev)] = builder.finalize(device=dev)
+    cpu, metal = models["cpu"], models[str(device)]
+    for name in ("body_mass", "body_inertia", "body_inv_mass", "body_inv_inertia"):
+        np.testing.assert_array_equal(getattr(metal, name).numpy(), getattr(cpu, name).numpy(), err_msg=name)
+
+
+add_function_test(
+    TestDeviceCapabilities,
+    "test_metal_body_inertia_matches_cpu",
+    test_metal_body_inertia_matches_cpu,
+    devices=get_metal_test_devices(),
+)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

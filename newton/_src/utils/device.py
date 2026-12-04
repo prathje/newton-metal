@@ -30,6 +30,7 @@ __all__ = [
     "active_capture_key",
     "capture_while_budget",
     "check_conditional_capture",
+    "emulate_fp64_on_metal",
     "is_capturing",
     "is_gpu",
     "is_graph_capture_allocation_enabled",
@@ -270,3 +271,18 @@ def capture_while_budget(device: wp.DeviceLike, max_iters: int) -> contextlib.Ab
     if is_metal(device) and _metal_records_conditionals():
         return wp.ScopedMetalCaptureWhileBudget(max(1, int(max_iters)))
     return contextlib.nullcontext()
+
+
+def emulate_fp64_on_metal(module, device: wp.DeviceLike = None) -> None:
+    """On a Metal ``device``, give ``module``'s ``float64`` code software double precision.
+
+    Apple GPUs have no fp64, and Warp's Metal backend rejects kernels that compute in
+    ``float64`` unless their module sets ``metal_fp64``. ``"emulate"`` keeps IEEE binary64
+    arithmetic, so the results match the CPU. ``module`` is a module name or a kernel's
+    Warp module (``kernel.module`` for ``module="unique"`` kernels). Other devices are
+    left untouched.
+    """
+    if not is_metal(device):
+        return
+    if wp.get_module_options(module).get("metal_fp64") != "emulate":
+        wp.set_module_options({"metal_fp64": "emulate"}, module)

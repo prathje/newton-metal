@@ -23,6 +23,7 @@ from ..geometry.deformable_visual import DeformableVisualMesh, _DeformableVisual
 from ..geometry.flags import ShapeFlags
 from ..geometry.inertia import _inverse_inertia_wp
 from ..utils.deprecation import warn_deprecation
+from ..utils.device import emulate_fp64_on_metal
 from ..utils.mesh import MeshAdjacency, MeshAdjacencyData
 from .control import Control
 from .enums import ModelFlags
@@ -3019,6 +3020,8 @@ class Model:
         bodies = wp.empty(0, dtype=wp.int32, device=self.device) if bodies is None else bodies
         dim = (variants.shape[0], max(self._variant_row_max, 1))
         selection = [variants, bodies, self._body_variant_count, self._body_variant_rows]
+        # The inverse inertia uses float64 intermediates (software fp64 on Metal).
+        emulate_fp64_on_metal(__name__, self.device)
         wp.launch(
             _select_body_variants_kernel,
             dim=dim,

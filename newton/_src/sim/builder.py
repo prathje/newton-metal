@@ -90,7 +90,7 @@ from ..math import quat_between_vectors_robust
 from ..usd.schema_resolver import SchemaResolver
 from ..utils import compute_world_offsets, tree_joint_mask
 from ..utils.deprecation import deprecate_nonkeyword_arguments, warn_deprecation
-from ..utils.device import is_metal, supports_texture_sdf
+from ..utils.device import emulate_fp64_on_metal, is_metal, supports_texture_sdf
 from ..utils.mesh import MeshAdjacency, split_mesh_components
 from .body_variants import (
     _BodyVariants,
@@ -17794,13 +17794,18 @@ class ModelBuilder:
 
             if validate_inertia and len(self.body_mass) > 0 and not self.validate_inertia_detailed:
                 # Use fast Warp kernel validation, correcting the Model arrays in place on device.
-                correction_count = wp.zeros(1, dtype=wp.int32)
+                # The kernel's eigensolver computes in float64, which Metal GPUs lack: on Metal it
+                # runs on CPU copies of the arrays (the CPU results), which are copied back.
+                on_metal = is_metal(current_device)
+                validate_mass = m.body_mass.to("cpu") if on_metal else m.body_mass
+                validate_inertia_arr = m.body_inertia.to("cpu") if on_metal else m.body_inertia
+                correction_count = wp.zeros(1, dtype=wp.int32, device="cpu" if on_metal else None)
                 wp.launch(
                     kernel=validate_and_correct_inertia_kernel,
                     dim=len(self.body_mass),
                     inputs=[
-                        m.body_mass,
-                        m.body_inertia,
+                        validate_mass,
+                        validate_inertia_arr,
                         self.balance_inertia,
                         self.bound_mass if self.bound_mass is not None else 0.0,
                         self.bound_inertia if self.bound_inertia is not None else 0.0,
@@ -17809,7 +17814,11 @@ class ModelBuilder:
                         self.inertia_correction,
                         correction_count,
                     ],
+                    device=validate_mass.device,
                 )
+                if on_metal:
+                    m.body_mass.assign(validate_mass)
+                    m.body_inertia.assign(validate_inertia_arr)
 
                 # Check if any corrections were made (single int transfer)
                 num_corrections = int(correction_count.numpy()[0])
@@ -17824,6 +17833,8 @@ class ModelBuilder:
             if len(body_mass) > 0:
                 # Stored builder inverses can be stale after edits or importer overrides.
                 # Compute from the final properties even when validation is skipped.
+                # The inverse uses float64 intermediates (software fp64 on Metal).
+                emulate_fp64_on_metal(compute_body_inverses_kernel.module, current_device)
                 wp.launch(
                     compute_body_inverses_kernel,
                     dim=len(body_mass),
