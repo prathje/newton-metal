@@ -38,7 +38,7 @@ from ...sim import (
 from ...sim.collide import _count_soft_particle_rigid_contact_pairs
 from ...sim.joint_mimic import has_supported_joint_mimics
 from ...utils import is_graph_capture_allocation_enabled
-from ...utils.device import is_capturing, supports_cooperative_blocks
+from ...utils.device import emulate_fp64_on_metal, is_capturing, supports_cooperative_blocks
 from ...utils.mesh import build_vertex_adjacency_with_warp
 from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase
@@ -939,6 +939,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             collision_frequency_type=collision_frequency_type,
         )
         self._empty_mesh_recovery = empty_mesh_recovery(model.device.alias)
+        # The rigid contact kernels resolve some contact quantities in float64
+        # (software fp64 on Metal, which has none; exact like CPU).
+        emulate_fp64_on_metal("newton._src.solvers.vbd.rigid_vbd_kernels", model.device)
         # The solver's warm-start setting is authoritative for an owned pipeline:
         # multiplier restores ride the pipeline's matched contact indices, so
         # history without matching silently cold-starts every refresh (k times per
