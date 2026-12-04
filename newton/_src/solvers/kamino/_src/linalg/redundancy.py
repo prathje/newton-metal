@@ -11,6 +11,7 @@ from functools import cache
 
 import warp as wp
 
+from .....utils.device import is_metal
 from ..core.math import FLOAT32_EPS
 from ..core.types import vec6f
 from .factorize import rcm_batch
@@ -848,6 +849,18 @@ class RedundantRowShift:
                 self._factor_kernel = make_llt_blocked_rcm_parallel_factorize_kernels(_FACTOR_BLOCK_SIZE)
             else:
                 self._factor_kernel = make_llt_blocked_rcm_factorize_kernel(_FACTOR_BLOCK_SIZE)
+            self._metal_fill_in_masks = None
+            if is_metal(device):
+                # The tile kernels build their views from row views of the storage, which Warp's
+                # Metal backend cannot pass to native snippets: use the tile-free Metal factorization
+                # and symbolic fill-in (as LLTBlockedRCMSolver does) and the Metal check kernel.
+                from .factorize import llt_blocked_rcm_metal as _metal  # noqa: PLC0415
+
+                self._factor_kernel = _metal.factorize_kernel(_FACTOR_BLOCK_SIZE, _metal.METAL_FACTORIZE_BLOCK_DIM)
+                self._fill_in_kernel = _metal.symbolic_fill_in_kernel(self._max_tiles)
+                self._metal_fill_in_masks = wp.zeros(
+                    num_worlds * _metal.symbolic_fill_in_words(self._max_tiles), dtype=wp.uint32, device=device
+                )
             padded = ((rows + _CHECK_TILE - 1) // _CHECK_TILE) * _CHECK_TILE
             self._rhs = wp.zeros((num_worlds, padded, 1), dtype=wp.float32, device=device)
             self._iterate = wp.zeros((num_worlds, padded), dtype=wp.float32, device=device)
@@ -1093,15 +1106,30 @@ class RedundantRowShift:
         )
 
         # Factorize the shifted blocks
-        llt_blocked_rcm_symbolic_fill_in(
-            kernel=self._fill_in_kernel,
-            dim=self._factor_dim,
-            tpo=self._tile_offset,
-            block_size=_FACTOR_BLOCK_SIZE,
-            tile_pattern=self._tile_pattern,
-            num_blocks=self.num_worlds,
-            device=device,
-        )
+        metal = self._metal_fill_in_masks is not None
+        if metal:
+            from .factorize import llt_blocked_rcm_metal as _metal  # noqa: PLC0415
+
+            _metal.launch_symbolic_fill_in(
+                self._fill_in_kernel,
+                self._factor_dim,
+                self._tile_offset,
+                _FACTOR_BLOCK_SIZE,
+                self._tile_pattern,
+                self._metal_fill_in_masks,
+                self.num_worlds,
+                device,
+            )
+        else:
+            llt_blocked_rcm_symbolic_fill_in(
+                kernel=self._fill_in_kernel,
+                dim=self._factor_dim,
+                tpo=self._tile_offset,
+                block_size=_FACTOR_BLOCK_SIZE,
+                tile_pattern=self._tile_pattern,
+                num_blocks=self.num_worlds,
+                device=device,
+            )
         factor_args = {
             "dim": self._factor_dim,
             "tpo": self._tile_offset,
@@ -1109,7 +1137,7 @@ class RedundantRowShift:
             "tile_pattern": self._tile_pattern,
             "L": self._factor,
             "num_blocks": self.num_worlds,
-            "block_dim": _FACTOR_BLOCK_DIM,
+            "block_dim": _metal.METAL_FACTORIZE_BLOCK_DIM if metal else _FACTOR_BLOCK_DIM,
             "device": device,
         }
         if self._parallel_factor:
@@ -1118,15 +1146,23 @@ class RedundantRowShift:
             llt_blocked_rcm_factorize(kernel=self._factor_kernel, **factor_args)
 
         # Check the shifted rows from the factors
+        if metal:
+            from .redundancy_metal import make_check_kernel_metal  # noqa: PLC0415
+
+            check_kernel = make_check_kernel_metal()
+            factor_inputs = [self._factor.flatten(), self._factor.strides[0] // 4]
+        else:
+            check_kernel = _make_check_kernel()
+            factor_inputs = [self._factor]
         wp.launch_tiled(
-            _make_check_kernel(),
+            check_kernel,
             dim=self.num_worlds,
             inputs=[
                 self._num_rows,
                 self._factor_dim,
                 self._num_kept,
                 self._order,
-                self._factor,
+                *factor_inputs,
                 self._diagonal,
                 self._reference,
                 wp.float32(self.threshold),
