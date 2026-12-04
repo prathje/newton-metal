@@ -18,7 +18,10 @@ single hand-written Metal kernel:
   correction and velocity bias, ``D x = v`` with the Cholesky factor that
   :class:`LLTBlockedSolver` computed, projection, dual update, residual maxima and
   sums, convergence test, restart / Nesterov acceleration, penalty update, cache of
-  the previous iterates);
+  the previous iterates), including the per-row penalty scale of unpenalized bilateral
+  rows, the Delassus dual residual (``dual_residual_mode="delassus"``, a compile-time
+  variant), the contact primal relative tolerance and the rows dropped by the
+  redundant-row detection;
 * the world loops until it converged or reached ``max_iterations``. With equal
   ``max_iterations`` in every world this is exactly what the global loop computes:
   the iterations a world sits out after convergence while other worlds continue are
@@ -112,7 +115,6 @@ def _msl_struct(name: str, wp_struct) -> str:
 _ARG_PTRS = (
     # problem
     "dim",
-    "mio",
     "vio",
     "nbc",
     "nl",
@@ -148,12 +150,20 @@ _ARG_PTRS = (
     "a",
     "a_p",
     "a_factor",
+    # per-row penalty scale, Delassus regularization, Delassus dual residual and redundant rows
+    "rho_scale",
+    "sigma",
+    "Dx_p",
+    "shift_off",
+    "shift_num",
+    "shifts",
 )
 
-_ARG_FMT = "<" + "Q" * len(_ARG_PTRS) + "II"
+# Pointers, then has_atol, the row stride of L, the row stride of shifts (in floats) and padding.
+_ARG_FMT = "<" + "Q" * len(_ARG_PTRS) + "IiiI"
 
 
-def _msl_source(tg: int, ncap: int, xcap: int) -> str:
+def _msl_source(tg: int, ncap: int, xcap: int, delassus_dual: bool = False, contact_rel_tol: float = 0.0) -> str:
     ptr_decl = "\n".join(f"    ulong {p};" for p in _ARG_PTRS)
     return (
         """
@@ -171,10 +181,15 @@ using namespace metal;
 #define XCAP {xcap}
 #define PENALTY_BALANCED {int(PADMMPenaltyUpdate.BALANCED)}
 #define FLOAT32_EPS {float(np.finfo(np.float32).eps)!r}f
+#define DELASSUS_DUAL {int(bool(delassus_dual))}
+#define CONTACT_REL_TOL {float(np.float32(contact_rel_tol))!r}f
+#define CONTACT_REL_TOL_ON {int(float(contact_rel_tol) > 0.0)}
 
 struct KArgs {{
 {ptr_decl}
     uint has_atol;
+    int ldl;
+    int lds;
     uint pad;
 }};
 """
@@ -447,7 +462,7 @@ kernel void kamino_llt_solve_wide(constant KArgs& A [[buffer(0)]],
     if (n <= 0) {
         return;
     }
-    const int m0 = DPTR(int, mio)[w];
+    device const float* Lw = DPTR(float, L) + (long)w * A.ldl;
     const int v0 = DPTR(int, vio)[w];
     // b is passed in "v", x in "x".
     if (n <= XCAP) {
@@ -455,7 +470,7 @@ kernel void kamino_llt_solve_wide(constant KArgs& A [[buffer(0)]],
             X[i] = DPTR(float, v)[v0 + i];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        llt_solve_tg(DPTR(float, L) + m0, n, &X[0], LB, SP, t, lane, sg);
+        llt_solve_tg(Lw, n, &X[0], LB, SP, t, lane, sg);
         for (int i = int(t); i < n; i += TG) {
             DPTR(float, x)[v0 + i] = X[i];
         }
@@ -466,7 +481,7 @@ kernel void kamino_llt_solve_wide(constant KArgs& A [[buffer(0)]],
             Xd[i] = DPTR(float, v)[v0 + i];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-        llt_solve_tg(DPTR(float, L) + m0, n, Xd, LB, SP, t, lane, sg);
+        llt_solve_tg(Lw, n, Xd, LB, SP, t, lane, sg);
     }
 }
 
@@ -516,6 +531,33 @@ static float3 project_to_coulomb_cone(float3 x, float mu)
     return y;
 }
 
+// _compute_delassus_dual_residual: P^-1 D (x - x_p) with D x = v - sigma x from (D + sigma I) x = v,
+// storing D x for the next iteration; the first iteration keeps the standard residual.
+static inline float delassus_dual_residual(int iterations, float p_i, float sigma, float v_i, float x_i,
+                                           device float* Dx_p, int index, float r_d_standard)
+{
+    const float Dx_i = v_i - sigma * x_i;
+    float r_d = r_d_standard;
+    if (iterations > 0) {
+        r_d = (1.0f / p_i) * (Dx_i - Dx_p[index]);
+    }
+    Dx_p[index] = Dx_i;
+    return r_d;
+}
+
+// _get_row_shift: the diagonal shift of a row dropped as redundant, or zero.
+static inline float row_shift(constant KArgs& A, int w, int local_id)
+{
+    if (A.shifts == 0) {
+        return 0.0f;
+    }
+    const int row = local_id - DPTR(int, shift_off)[w];
+    if (row >= 0 && row < DPTR(int, shift_num)[w]) {
+        return DPTR(float, shifts)[(long)w * A.lds + row];
+    }
+    return 0.0f;
+}
+
 #define CTRL_RESTART 1
 #define CTRL_CONVERGED 2
 #define CTRL_FROZEN 4
@@ -532,7 +574,6 @@ static void padmm_world(constant KArgs& A, uint w, uint t, uint lane, uint sg, X
 {
     const int ncts = DPTR(int, dim)[w];
     const int vio = DPTR(int, vio)[w];
-    const int m0 = DPTR(int, mio)[w];
     const int nbc = DPTR(int, nbc)[w];
     const int nl = DPTR(int, nl)[w];
     const int nc = DPTR(int, nc)[w];
@@ -544,7 +585,11 @@ static void padmm_world(constant KArgs& A, uint w, uint t, uint lane, uint sg, X
     const PadmmConfig config = DPTR(PadmmConfig, config)[w];
     const float eta = config.eta;
 
-    device const float* Lm = DPTR(float, L) + m0;
+    device const float* Lm = DPTR(float, L) + (long)w * A.ldl;
+    device const float* rho_scale = DPTR(float, rho_scale);
+    device float* sDx_p = DPTR(float, Dx_p);
+    // The dense Delassus matrix holds sigma[0] (see _get_delassus_regularization, dense branch).
+    const float sigma0 = DPTR(float, sigma)[2 * w];
     device const float* mu = DPTR(float, mu);
     device const float* v_f = DPTR(float, v_f);
     device const float* bound_lower = DPTR(float, bound_lower);
@@ -571,6 +616,9 @@ static void padmm_world(constant KArgs& A, uint w, uint t, uint lane, uint sg, X
 
     float rho = pen.rho;
     bool frozen = status.converged != 0 || status.iterations >= config.max_iterations;
+    // Every thread tracks the iteration count (thread 0's status.iterations) for the
+    // Delassus dual residual, which reads the count before this iteration's increment.
+    int iterations = status.iterations;
 
     while (!frozen) {
         // --- De Saxce correction and velocity bias: v = -v_f - s + eta x_p + rho y_hat + z_hat
@@ -590,18 +638,25 @@ static void padmm_world(constant KArgs& A, uint w, uint t, uint lane, uint sg, X
                     }
                 }
             }
-            const float vi = -v_f[k] - s + eta * sx_p[k] + rho * sy_hat[k] + sz_hat[k];
+            const float rho_k = rho * rho_scale[k];
+            const float vi = -v_f[k] - s + eta * sx_p[k] + rho_k * sy_hat[k] + sz_hat[k];
             sv[k] = vi;
             X[i] = vi;
         }
         xbarrier(X);
+#if DELASSUS_DUAL
+        // The residual below reads v of rows written by other threads.
+        threadgroup_barrier(mem_flags::mem_device);
+#endif
 
         // --- Unconstrained solution: D x = v
         llt_solve_tg(Lm, ncts, X, LB, SP, t, lane, sg);
 
         // --- Projection, dual update, residuals
         const float inv_rho = 1.0f / rho;
-        float r_p_local = 0.0f, r_d_local = 0.0f, r_c_local = 0.0f;
+        // Contacts are unscaled rows: _get_delassus_regularization(dense, sigma, eta, rho, 1.0).
+        const float sigma_c = sigma0 - (1.0f - 1.0f) * (sigma0 - eta);
+        float r_p_local = 0.0f, r_d_local = 0.0f;
         float r_dx_local = 0.0f, r_dy_local = 0.0f, r_dz_local = 0.0f;
         for (int local_id = int(t); local_id < ncts; local_id += TG) {
             const int thread_offset = vio + local_id;
@@ -616,8 +671,8 @@ static void padmm_world(constant KArgs& A, uint w, uint t, uint lane, uint sg, X
                     const float y1 = X[jl + 1] - inv_rho * sz_hat[ccio_j + 1];
                     const float y2 = X[jl + 2] - inv_rho * sz_hat[ccio_j + 2];
                     const float3 y_proj = project_to_coulomb_cone(float3(y0, y1, y2), mu[cio + cid]);
-                    const float3 x_c = float3(X[jl], X[jl + 1], X[jl + 2]);
                     float3 z_c = float3(0.0f);
+                    float r_p_c = 0.0f;
                     for (int comp = 0; comp < 3; ++comp) {
                         const int idx = ccio_j + comp;
                         const float x = X[jl + comp];
@@ -631,22 +686,39 @@ static void padmm_world(constant KArgs& A, uint w, uint t, uint lane, uint sg, X
                         sy[idx] = y;
                         sz[idx] = z;
                         const float r_p = p_i * (x - y);
-                        const float r_d = (1.0f / p_i) * (eta * (x - x_p) + rho * (y - y_p));
+                        float r_d = (1.0f / p_i) * (eta * (x - x_p) + rho * (y - y_p));
+#if DELASSUS_DUAL
+                        r_d = delassus_dual_residual(iterations, p_i, sigma_c, sv[idx], x, sDx_p, idx, r_d);
+#endif
                         const float r_dx = p_i * (x - x_p);
                         const float r_dy = p_i * (y - y_p);
                         const float r_dz = (1.0f / p_i) * (z - z_p);
-                        r_p_local = max(r_p_local, abs(r_p));
+                        r_p_c = max(r_p_c, abs(r_p));
                         r_d_local = max(r_d_local, abs(r_d));
                         r_dx_local += r_dx * r_dx;
                         r_dy_local += r_dy * r_dy;
                         r_dz_local += r_dz * r_dz;
                     }
-                    r_c_local = max(r_c_local, abs(x_c[0] * z_c[0] + x_c[1] * z_c[1] + x_c[2] * z_c[2]));
+#if CONTACT_REL_TOL_ON
+                    // Relax the primal tolerance by the contact velocity (see the Warp kernel).
+                    const float tol_p = config.primal_tolerance;
+                    if (tol_p > 0.0f) {
+                        const float z_max = max(abs(z_c[0]), max(abs(z_c[1]), abs(z_c[2])));
+                        r_p_c *= tol_p / (tol_p + CONTACT_REL_TOL * z_max);
+                    }
+#endif
+                    r_p_local = max(r_p_local, r_p_c);
                 }
             } else {
                 const float x = X[local_id];
                 const float z_p = sz_hat[thread_offset];
-                float y = x - inv_rho * z_p;
+                const float rs = rho_scale[thread_offset];
+                const float rho_i = rho * rs;
+                // _compute_projection_argument_row: the identity on unpenalized (bilateral) rows.
+                float y = x;
+                if (rho_i > 0.0f) {
+                    y = x - (1.0f / rho_i) * z_p;
+                }
                 const bool is_bounded = nbc > 0 && local_id >= bcgo && local_id < bcgo + nbc;
                 const int bio = bcio + local_id - bcgo;
                 const bool is_limit = nl > 0 && local_id >= lcgo && local_id < lcgo + nl;
@@ -659,11 +731,23 @@ static void padmm_world(constant KArgs& A, uint w, uint t, uint lane, uint sg, X
                 const float y_p = sy_hat[thread_offset];
                 const float z_prev = sz_hat[thread_offset];
                 const float p_i = P[thread_offset];
-                const float z = z_prev + rho * (y - x);
+                // _compute_dual_variable_row: the dual variable vanishes on unpenalized rows.
+                float z = 0.0f;
+                if (rho_i > 0.0f) {
+                    z = z_prev + rho_i * (y - x);
+                }
                 sy[thread_offset] = y;
                 sz[thread_offset] = z;
                 const float r_p = p_i * (x - y);
-                const float r_d = (1.0f / p_i) * (eta * (x - x_p) + rho * (y - y_p));
+                float r_d = (1.0f / p_i) * (eta * (x - x_p) + rho_i * (y - y_p));
+#if DELASSUS_DUAL
+                const float sigma_r = sigma0 - (1.0f - rs) * (sigma0 - eta);
+                r_d = delassus_dual_residual(iterations, p_i, sigma_r, sv[thread_offset], x, sDx_p, thread_offset, r_d);
+                // Exclude the dropped redundant rows, whose velocity follows from the kept rows.
+                if (row_shift(A, int(w), local_id) > 0.0f) {
+                    r_d = 0.0f;
+                }
+#endif
                 const float r_dx = p_i * (x - x_p);
                 const float r_dy = p_i * (y - y_p);
                 const float r_dz = (1.0f / p_i) * (z - z_prev);
@@ -672,27 +756,18 @@ static void padmm_world(constant KArgs& A, uint w, uint t, uint lane, uint sg, X
                 r_dx_local += r_dx * r_dx;
                 r_dy_local += r_dy * r_dy;
                 r_dz_local += r_dz * r_dz;
-                if (is_bounded) {
-                    const float lo_b = bound_lower[bio];
-                    const float up_b = bound_upper[bio];
-                    const float r_box = (x - lo_b) * max(z, 0.0f) + (up_b - x) * max(-z, 0.0f);
-                    r_c_local = max(r_c_local, abs(r_box));
-                } else if (is_limit) {
-                    r_c_local = max(r_c_local, abs(x * z));
-                }
             }
         }
+        iterations += 1;
         // Reduce to world-level metrics (maxima exact; sums in a fixed order).
         r_p_local = simd_max(r_p_local);
         r_d_local = simd_max(r_d_local);
-        r_c_local = simd_max(r_c_local);
         r_dx_local = simd_sum(r_dx_local);
         r_dy_local = simd_sum(r_dy_local);
         r_dz_local = simd_sum(r_dz_local);
         if (lane == 0) {
             RED[0 * NSG + sg] = r_p_local;
             RED[1 * NSG + sg] = r_d_local;
-            RED[2 * NSG + sg] = r_c_local;
             RED[3 * NSG + sg] = r_dx_local;
             RED[4 * NSG + sg] = r_dy_local;
             RED[5 * NSG + sg] = r_dz_local;
@@ -700,12 +775,11 @@ static void padmm_world(constant KArgs& A, uint w, uint t, uint lane, uint sg, X
         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
 
         if (t == 0) {
-            float r_p_max = RED[0], r_d_max = RED[NSG], r_c_max = RED[2 * NSG];
+            float r_p_max = RED[0], r_d_max = RED[NSG];
             float r_dx_l2_sum = RED[3 * NSG], r_dy_l2_sum = RED[4 * NSG], r_dz_l2_sum = RED[5 * NSG];
             for (int g = 1; g < NSG; ++g) {
                 r_p_max = max(r_p_max, RED[g]);
                 r_d_max = max(r_d_max, RED[NSG + g]);
-                r_c_max = max(r_c_max, RED[2 * NSG + g]);
                 r_dx_l2_sum += RED[3 * NSG + g];
                 r_dy_l2_sum += RED[4 * NSG + g];
                 r_dz_l2_sum += RED[5 * NSG + g];
@@ -713,7 +787,6 @@ static void padmm_world(constant KArgs& A, uint w, uint t, uint lane, uint sg, X
             status.iterations += 1;
             status.r_p = r_p_max;
             status.r_d = r_d_max;
-            status.r_c = r_c_max;
             if (A.has_atol && config.linear_solver_tolerance_ratio > 0.0f) {
                 atol_val = max(config.linear_solver_tolerance_ratio * r_p_max, FLOAT32_EPS);
                 wrote_atol = true;
@@ -722,8 +795,7 @@ static void padmm_world(constant KArgs& A, uint w, uint t, uint lane, uint sg, X
             status.r_dy = sqrt(r_dy_l2_sum);
             status.r_dz = sqrt(r_dz_l2_sum);
             status.r_a = rho * r_dy_l2_sum + (1.0f / rho) * r_dz_l2_sum;
-            if (status.iterations > 1 && r_p_max <= config.primal_tolerance && r_d_max <= config.dual_tolerance
-                && r_c_max <= config.compl_tolerance) {
+            if (status.iterations > 1 && r_p_max <= config.primal_tolerance && r_d_max <= config.dual_tolerance) {
                 status.converged = 1;
             }
             const bool done_now = status.converged != 0 || status.iterations >= config.max_iterations;
@@ -832,14 +904,14 @@ kernel void kamino_padmm_accel_dense(constant KArgs& A [[buffer(0)]],
 _PSO_CACHE: dict = {}
 
 
-def _pso(entry: str, tg: int, ncap: int):
+def _pso(entry: str, tg: int, ncap: int, delassus_dual: bool = False, contact_rel_tol: float = 0.0):
     from warp._src.metal_dispatch import get_dispatcher  # noqa: PLC0415
 
     xcap = _xcap(tg, ncap)
-    key = (entry, tg, ncap, xcap)
+    key = (entry, tg, ncap, xcap, bool(delassus_dual), float(contact_rel_tol))
     pso = _PSO_CACHE.get(key)
     if pso is None:
-        pso = get_dispatcher().compile(_msl_source(tg, ncap, xcap), entry)
+        pso = get_dispatcher().compile(_msl_source(tg, ncap, xcap, delassus_dual, contact_rel_tol), entry)
         _PSO_CACHE[key] = pso
     return pso
 
@@ -873,7 +945,31 @@ def _buffer(arr: wp.array):
     return buf, int(buf.gpuAddress()) + int(off)
 
 
-def _dispatch(entry: str, num_worlds: int, max_dim: int, arrays: dict, modes: dict, has_atol: bool, tg: int):
+def _row_stride(arr) -> int:
+    """Row stride in floats of a 2-D float32 storage (0 when absent)."""
+    if arr is None or arr.size == 0:
+        return 0
+    if arr.ndim != 2 or arr.strides[1] != 4 or arr.strides[0] % 4 != 0:
+        raise ValueError(f"Kamino fused PADMM: expected 2-D float32 rows with unit inner stride, got {arr.strides}")
+    return arr.strides[0] // 4
+
+
+def _padmm_variant(solver) -> tuple[bool, float]:
+    """``(delassus_dual_residual, contact_primal_relative_tolerance)`` as the solver's Warp kernels use them."""
+    config = solver._config[0]
+    return config.dual_residual_mode == "delassus", float(config.contact_primal_relative_tolerance)
+
+
+def _dispatch(
+    entry: str,
+    num_worlds: int,
+    max_dim: int,
+    arrays: dict,
+    modes: dict,
+    has_atol: bool,
+    tg: int,
+    variant: tuple[bool, float] = (False, 0.0),
+):
     from warp._src.metal_dispatch import get_dispatcher  # noqa: PLC0415
 
     if tg < 64 or tg % 32 != 0:
@@ -893,8 +989,10 @@ def _dispatch(entry: str, num_worlds: int, max_dim: int, arrays: dict, modes: di
         if prev is not None and prev[1] != mode:
             mode = "rw"
         resources[id(buf)] = (buf, mode)
-    packed = struct.pack(_ARG_FMT, *addrs, int(has_atol), 0)
-    pso = _pso(entry, tg, _ncap(max_dim))
+    packed = struct.pack(
+        _ARG_FMT, *addrs, int(has_atol), _row_stride(arrays.get("L")), _row_stride(arrays.get("shifts")), 0
+    )
+    pso = _pso(entry, tg, _ncap(max_dim), *variant)
     if int(pso.maxTotalThreadsPerThreadgroup()) < tg:
         raise RuntimeError(
             f"Kamino fused PADMM: {entry} allows at most {int(pso.maxTotalThreadsPerThreadgroup())} threads per "
@@ -944,7 +1042,9 @@ def fused_padmm_supported(solver, problem) -> bool:
     tg = _tg_for(solver._size.num_worlds, FUSED_TG_SIZE)
     if _xcap(tg, ncap) < 32:
         return False
-    return int(_pso("kamino_padmm_accel_dense", tg, ncap).maxTotalThreadsPerThreadgroup()) >= tg
+    return (
+        int(_pso("kamino_padmm_accel_dense", tg, ncap, *_padmm_variant(solver)).maxTotalThreadsPerThreadgroup()) >= tg
+    )
 
 
 def _tg_bytes(tg: int, xcap: int) -> int:
@@ -967,7 +1067,6 @@ def launch_fused_padmm_accel(solver, problem, tg: int = FUSED_TG_SIZE) -> None:
     lin = problem._delassus._solver
     arrays = {
         "dim": d.dim,
-        "mio": d.mio,
         "vio": d.vio,
         "nbc": d.nbc,
         "nl": d.nl,
@@ -1000,8 +1099,16 @@ def launch_fused_padmm_accel(solver, problem, tg: int = FUSED_TG_SIZE) -> None:
         "a": st.a,
         "a_p": st.a_p,
         "a_factor": st.a_factor,
+        "rho_scale": st.rho_scale,
+        "sigma": st.sigma,
+        "Dx_p": st.Dx_p,
     }
-    writes = ("penalty", "status", "done", "atol", "x", "x_p", "y", "z", "y_hat", "z_hat", "y_p", "z_p", "v")
+    detection = solver._redundant_joints
+    if detection is not None:
+        arrays["shift_off"] = solver._kinematic_cts_offset
+        arrays["shift_num"] = solver._num_kinematic_cts
+        arrays["shifts"] = detection.shifts
+    writes = ("penalty", "status", "done", "atol", "x", "x_p", "y", "z", "y_hat", "z_hat", "y_p", "z_p", "v", "Dx_p")
     modes = dict.fromkeys((*writes, "a", "a_p", "a_factor"), "rw")
     _dispatch(
         "kamino_padmm_accel_dense",
@@ -1011,6 +1118,7 @@ def launch_fused_padmm_accel(solver, problem, tg: int = FUSED_TG_SIZE) -> None:
         modes,
         sd.linear_solver_atol is not None,
         tg,
+        _padmm_variant(solver),
     )
 
 
@@ -1018,7 +1126,6 @@ def launch_wide_llt_solve(
     num_blocks: int,
     max_dim: int,
     dim: wp.array,
-    mio: wp.array,
     vio: wp.array,
     L: wp.array,
     b: wp.array,
@@ -1027,7 +1134,7 @@ def launch_wide_llt_solve(
 ) -> None:
     """Solve ``L L^T x = b`` per block with one threadgroup per block (``x`` may alias ``b``)."""
     tg = _tg_for(num_blocks, tg)
-    arrays = {"dim": dim, "mio": mio, "vio": vio, "L": L, "v": b, "x": x}
+    arrays = {"dim": dim, "vio": vio, "L": L, "v": b, "x": x}
     modes = {"x": "rw"}
     _dispatch("kamino_llt_solve_wide", num_blocks, max_dim, arrays, modes, False, tg)
 
@@ -1049,7 +1156,7 @@ def probe_div_rn(a: wp.array, b: wp.array, out: wp.array, count: wp.array) -> No
         buf, addr = _buffer(arr)
         addrs.append(addr)
         resources[id(buf)] = (buf, "rw")
-    packed = struct.pack(_ARG_FMT, *addrs, 0, 0)
+    packed = struct.pack(_ARG_FMT, *addrs, 0, 0, 0, 0)
     get_dispatcher().dispatch(
         _pso("kamino_div_rn_probe", 64, 32),
         [(packed, len(packed))],

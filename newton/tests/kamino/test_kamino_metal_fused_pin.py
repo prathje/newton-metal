@@ -23,14 +23,15 @@ from newton._src.solvers.kamino._src.linalg import linear
 from newton._src.solvers.kamino._src.solvers.padmm import kernels, math, solver
 
 # (module, qualified name) -> sha256 of the dedented source, recorded when metal_fused.py was
-# last verified against them (metal-r10-kperf 0b10052a + review a7d26f7b).
+# last verified against them (metal-r15-upstream: delassus dual residual, contact relative tolerance,
+# per-row penalty scale and redundant-row shifts ported; r_c removed).
 PINNED = {
-    ("solver", "PADMMSolver.solve"): "ec3121e678a528f4731520e95947e3eaffee425d3e969952bb0c51a7400772b8",
+    ("solver", "PADMMSolver.solve"): "ead0a3b97b7983ebfa4027d2a4ac61de8c8153ccb3f1bd2bc47cbc90db8e29d7",
     ("solver", "PADMMSolver._step_accel"): "a1210530c99bf68f2d3e6e44bd7d31325c11e0e17ae9592ea84486f996efd34a",
     (
         "solver",
         "PADMMSolver._update_desaxce_and_velocity_bias",
-    ): "2ef7584f75c2540c0e5759911ec50e779e1afa4c5a83f7d859e11e06bbd58e28",
+    ): "9fa0e29ec13364890678fd70c2e1ee821de9ff002a24b3ac7f57bd1bdd668afd",
     (
         "solver",
         "PADMMSolver._update_unconstrained_solution",
@@ -38,15 +39,15 @@ PINNED = {
     (
         "solver",
         "PADMMSolver._update_projection_dual_convergence_accel",
-    ): "5398d7a8650cbb44371bfe433d66aa72c51eb22090f6b0acd76b8363a9f24d3c",
+    ): "e980694a233ad8ab72c036535e20c03878a2b620e56d92b9878fd95ca7c792ae",
     (
         "kernels",
         "make_desaxce_correction_and_velocity_bias_kernel",
-    ): "5b12849c54e104542b0b4e7e1798377a8b96ccbfd9d51fad8beda712c9924893",
+    ): "abd5c0cedf0368f2aa2ec6b9fe22ffec4acec2f1bccd592ed315c2c9c669e518",
     (
         "kernels",
         "_make_project_dual_convergence_accel_kernel",
-    ): "61c7436603e47d42cdba26288ac4b8f7f89744f611d37184108600bcb65a6d64",
+    ): "2b89a3d862c223d69a21e2e3af1d228425a64b7717ec312faacfe689fe143217",
     ("kernels", "_update_penalty"): "0827c8d8286682a6dd2e4afa2c7001dc2a592f701771a0d629c6408ff0824e0d",
     ("math", "project_to_coulomb_cone"): "10824f534c9173324137dbf9e6955bc9078804851e84e62d5f3bf353570250f5",
     (
@@ -54,11 +55,16 @@ PINNED = {
         "compute_box_complementarity_residual",
     ): "fbad3954c50f97f1e90015c6c5973fce4643a39e52bd46b1b955a1ab48313372",
     ("math", "compute_desaxce_corrections"): "e6d478f4d89a74e5e06178b7165efbb4571bf9a475b4145f32fde0c4fe0ef6ac",
-    ("linear", "LLTBlockedSolver._solve_impl"): "bb9ca51b789646d8d6793d9300d75fccbab4ab33d0f0709b5a8ea1d58c19a7be",
+    ("linear", "LLTBlockedSolver._solve_impl"): "510f0c2749c28810aad10958dfe59b9d0c349dc800e5333e5b7fd1ad568ab18f",
     (
         "linear",
         "LLTBlockedSolver._solve_inplace_impl",
-    ): "a250e171adc38464e8d23e35f574333003fcaf23ee4b1b80ff654419e8c8dff1",
+    ): "cfb6e37bd545bd3f499af0041280fb545600f6d0bf6763d347725fd54fc30ac5",
+    ("kernels", "_compute_delassus_dual_residual"): "6fa704b20323435fa609963437315e925db86015208de3b4bd662ca41a98c062",
+    ("kernels", "_get_delassus_regularization"): "44572c585fe06b7beac93ead637cc559e4073b520902707bf7639a86b4237570",
+    ("kernels", "_get_row_shift"): "4702004ad5ea3f1e8f5c4c732e598eae811d5d7134db9880bf079721d7b6c69a",
+    ("kernels", "_compute_projection_argument_row"): "6bc6bc86f20d51c236aaaf4be692ae2063e588e45752c67726e5083fe66fbed6",
+    ("kernels", "_compute_dual_variable_row"): "b86f01557d4b611845579e1dddfdb63fab2be274c4b0457cca38f0764ab9d8d0",
 }
 
 _MODULES = {"solver": solver, "kernels": kernels, "math": math, "linear": linear}
