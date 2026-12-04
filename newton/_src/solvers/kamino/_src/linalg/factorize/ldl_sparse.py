@@ -17,6 +17,7 @@ from typing import Literal
 import numpy as np
 import warp as wp
 
+from ......utils.device import is_metal
 from ..core import DenseLinearOperatorData, DenseSquareMultiLinearInfo
 from ..linear import DirectSolver
 from .ldl_dense import DenseLDLStorage, rhs_array_type
@@ -48,6 +49,12 @@ _Rhs = wp.array[wp.float32] | wp.array2d[wp.float32]
 ###
 # Functions
 ###
+
+
+LDL_RCM_METAL_UNSUPPORTED_MESSAGE = (
+    "LDLBlockSparseSolver(ordering='rcm') is not supported on Metal devices yet (its solutions diverge from "
+    "the CPU's there); use ordering='meca' (the default), another linear solver, or a CPU or CUDA device."
+)
 
 
 def _rcm_ordering(graph):
@@ -632,6 +639,8 @@ class LDLBlockSparseSolver(DirectSolver):
             raise ValueError("LDLBlockSparseSolver supports float32 matrices.")
         if operator.info.itype != wp.int32:
             raise ValueError("LDLBlockSparseSolver supports int32 indices.")
+        if is_metal(self._device) and self._ordering == "rcm":
+            raise NotImplementedError(LDL_RCM_METAL_UNSUPPORTED_MESSAGE)
         info = operator.info
         self._device = info.dim.device
         capacities = info.maxdim.numpy().tolist()

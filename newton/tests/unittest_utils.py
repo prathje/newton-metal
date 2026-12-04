@@ -727,6 +727,12 @@ class NewtonTestCase(unittest.TestCase):
         self._output_capture.begin()
         self.addCleanup(self._finish_output_capture)
         self._output_capture.add_pattern(_METAL_PRINT_NOTICE_RE, stream="stderr", required=False)
+        if getattr(wp.get_device(), "is_metal", False):
+            # Tests on a Metal default device (Kamino's) skip, also per subTest, where they construct
+            # a Kamino backend that is unsupported on Metal and raises NotImplementedError there.
+            stack = contextlib.ExitStack()
+            stack.enter_context(_kamino_metal_unsupported_as_skip())
+            self.addCleanup(stack.close)
         super()._callSetUp()
 
     def expectOutputRegex(self, regex: str, *, stream: str = "any", report: bool = False):
@@ -870,6 +876,37 @@ def find_nonfinite_members(obj: Any | None) -> list[str]:
             if not np.isfinite(arr).all():
                 nonfinite_members.append(key)
     return nonfinite_members
+
+
+@contextlib.contextmanager
+def _kamino_metal_unsupported_as_skip():
+    """Turn the Metal guards of Kamino's LOX solver and the RCM-ordered LDL into :class:`unittest.SkipTest`.
+
+    Only those exact NotImplementedError messages are converted, at the method that raises them,
+    so a ``subTest`` that constructs such a backend is skipped and the others still run.
+    """
+    from newton._src.solvers.kamino._src.linalg.factorize import ldl_sparse  # noqa: PLC0415
+    from newton._src.solvers.kamino._src.solvers.lox import solver as lox_solver  # noqa: PLC0415
+
+    def wrap(owner, name, message):
+        original = getattr(owner, name)
+
+        @functools.wraps(original)
+        def method(*args, **kwargs):
+            try:
+                return original(*args, **kwargs)
+            except NotImplementedError as e:
+                if str(e) != message:
+                    raise
+                raise unittest.SkipTest(str(e)) from e
+
+        return mock.patch.object(owner, name, method)
+
+    with (
+        wrap(lox_solver.LOXSolver, "finalize", lox_solver.LOX_METAL_UNSUPPORTED_MESSAGE),
+        wrap(ldl_sparse.LDLBlockSparseSolver, "_allocate_impl", ldl_sparse.LDL_RCM_METAL_UNSUPPORTED_MESSAGE),
+    ):
+        yield
 
 
 # For legacy TestCase classes, check_output=True wraps the function in CheckOutput.
