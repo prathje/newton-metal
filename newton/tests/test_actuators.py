@@ -7594,7 +7594,7 @@ class TestImplicitMetalMatchesCpu(unittest.TestCase):
             np.testing.assert_allclose(p_got, p_ref, rtol=1e-14, atol=1e-15, err_msg=f"impulse, step {step}")
             np.testing.assert_array_equal(f_got, f_ref, err_msg=f"effort, step {step}")
 
-    @unittest.skipUnless(_HAS_ONNX and _HAS_WARP_NN, "onnx or warp-nn not installed")
+    @requires("onnx", "warp_nn")
     def test_neural_mlp_multi_world_matches_cpu(self):
         """A batched MLP linearization (partial network tiles) solves the same on Metal and CPU."""
         tmp_dir = tempfile.mkdtemp()
