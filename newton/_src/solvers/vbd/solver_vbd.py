@@ -939,9 +939,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             collision_frequency_type=collision_frequency_type,
         )
         self._empty_mesh_recovery = empty_mesh_recovery(model.device.alias)
-        # The rigid contact kernels resolve some contact quantities in float64
-        # (software fp64 on Metal, which has none; exact like CPU).
-        emulate_fp64_on_metal("newton._src.solvers.vbd.rigid_vbd_kernels", model.device)
         # The solver's warm-start setting is authoritative for an owned pipeline:
         # multiplier restores ride the pipeline's matched contact indices, so
         # history without matching silently cold-starts every refresh (k times per
@@ -1026,6 +1023,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             )
             for module in rigid_modules:
                 self._set_module_options(options, module=module)
+                # The rigid contact kernels resolve some contact quantities in float64
+                # (software fp64 on Metal, which has none; exact like CPU).
+                emulate_fp64_on_metal(module, model.device)
             self._set_module_options(options | {"fast_math": enable_fast_math}, module=update_duals_joint.module)
         if model.joint_count > 0:
             self._set_module_options(
