@@ -905,16 +905,16 @@ class TestKaminoMetalLanes(unittest.TestCase):
             SolverKamino(model, SolverKamino.Config(dynamics_solver="lox", use_collision_detector=False))
 
     def test_ldl_solver_rejected_on_metal(self):
-        # The block-sparse LDL (new upstream, opt-in) differs from the CPU on Metal: the RCM ordering
-        # diverges in the heterogeneous SCC rollout (|qd| 400 vs 0.7), and with MECA the APGD Schur
-        # operator scale is off by 1.4%. Construction must fail loudly for both orderings.
+        # The dense path of the LDL (implicit complete pattern, no block_rows/block_edges) passes a
+        # struct-field array to a func_native snippet, which Warp rejects on Metal: construction must fail
+        # loudly for both orderings. The block-sparse path is supported (see the CPU comparison below).
         from newton._src.solvers.kamino._src.linalg.factorize.ldl_sparse import LDLBlockSparseSolver  # noqa: PLC0415
 
         info = DenseSquareMultiLinearInfo()
         info.finalize(dimensions=[6], dtype=wp.float32, device=self.metal)
         matrix = wp.zeros(info.matrix_shape, dtype=wp.float32, device=self.metal)
         for ordering in ("meca", "rcm"):
-            with self.assertRaisesRegex(NotImplementedError, "LDLBlockSparseSolver is not supported on Metal"):
+            with self.assertRaisesRegex(NotImplementedError, "LDLBlockSparseSolver with the implicit complete"):
                 LDLBlockSparseSolver(
                     DenseLinearOperatorData(info=info, mat=matrix), ordering=ordering, device=self.metal
                 )
@@ -922,7 +922,7 @@ class TestKaminoMetalLanes(unittest.TestCase):
         # and a CPU operator must still work while a Metal device is the default.
         for device in (None, "cpu"):
             with self.subTest(device=device), wp.ScopedDevice("cpu"):
-                with self.assertRaisesRegex(NotImplementedError, "LDLBlockSparseSolver is not supported on Metal"):
+                with self.assertRaisesRegex(NotImplementedError, "LDLBlockSparseSolver with the implicit complete"):
                     LDLBlockSparseSolver(DenseLinearOperatorData(info=info, mat=matrix), device=device)
         cpu_info = DenseSquareMultiLinearInfo()
         cpu_info.finalize(dimensions=[6], dtype=wp.float32, device="cpu")
@@ -933,6 +933,58 @@ class TestKaminoMetalLanes(unittest.TestCase):
             x = wp.ones(6, dtype=wp.float32, device="cpu")
             solver.solve_inplace(x)
         np.testing.assert_allclose(x.numpy(), 1.0)
+
+    def test_ldl_block_sparse_matches_cpu(self):
+        # The block-sparse LDL factor (ldl_sparse._factor_level: in-place lower solve into the transpose of a
+        # reshape view) was silently wrong on Metal before Warp 4cc7abb1a (off-diagonal blocks = B / d, the
+        # RCM SCC rollout diverged). Factor, solves and a captured re-factorization must match the CPU.
+        from newton._src.solvers.kamino._src.linalg.factorize.ldl_sparse import LDLBlockSparseSolver  # noqa: PLC0415
+
+        rng = np.random.default_rng(619)
+        groups = [[[0, 3], [1, 4, 6], [2, 5], [7]], [[0], [1, 3], [2]], [[0]]]
+        edges = [[(0, 1), (1, 2), (2, 3), (3, 0)], [(0, 2)], []]
+        matrices = []
+        for rows, pairs in zip(groups, edges, strict=True):
+            n = sum(map(len, rows))
+            a = np.zeros((n, n), dtype=np.float32)
+            for i, j in [*pairs, *((k, k) for k in range(len(rows)))]:
+                block = rng.normal(0.0, 0.1, (len(rows[i]), len(rows[j])))
+                a[np.ix_(rows[i], rows[j])] += block
+                a[np.ix_(rows[j], rows[i])] += block.T
+            a += np.diag(np.sum(np.abs(a), axis=1) + 1.0)
+            matrices.append(a)
+        rhs = rng.normal(size=13).astype(np.float32)
+
+        def run(device, ordering):
+            info = DenseSquareMultiLinearInfo()
+            info.finalize([8, 4, 1], dtype=wp.float32, device=device)
+            source = np.zeros(info.matrix_shape, dtype=np.float32)
+            for world, matrix in enumerate(matrices):
+                source[world, : matrix.size] = matrix.ravel()
+            a = wp.array(source, device=device)
+            solver = LDLBlockSparseSolver(block_rows=groups, block_edges=edges, ordering=ordering, device=device)
+            solver.finalize(DenseLinearOperatorData(info=info, mat=a))
+            b = wp.array(rhs, device=device)
+            x = wp.zeros(13, dtype=wp.float32, device=device)
+            solver.compute(a)
+            solver.solve(b, x)
+            out = [solver.factors.numpy(), solver.diagonal.numpy(), x.numpy()]
+            if not wp.get_device(device).is_cpu:
+                with wp.ScopedCapture(device) as capture:
+                    solver.compute(a)
+                    solver.solve(b, x)
+                a.assign(source * 2.0)
+                wp.capture_launch(capture.graph)
+                out.append(x.numpy())
+            return out
+
+        for ordering in ("meca", "rcm"):
+            with self.subTest(ordering=ordering):
+                cpu = run("cpu", ordering)
+                metal = run(self.metal, ordering)
+                for name, m, c in zip(("factors", "diagonal", "x"), metal[:3], cpu, strict=True):
+                    np.testing.assert_allclose(m, c, rtol=2e-6, atol=2e-6, err_msg=name)
+                np.testing.assert_allclose(metal[3], cpu[2] / 2.0, rtol=3e-6, atol=3e-6, err_msg="captured")
 
     def test_rcm_blocked_cholesky_matches_cpu_bitwise(self):
         # Metal traverses the RCM graph in the CPU's order, and its factorize/solve kernels

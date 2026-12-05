@@ -52,8 +52,9 @@ _Rhs = wp.array[wp.float32] | wp.array2d[wp.float32]
 
 
 LDL_METAL_UNSUPPORTED_MESSAGE = (
-    "LDLBlockSparseSolver is not supported on Metal devices yet (its results differ from the CPU's there); "
-    "use the LLTB or LLTBRCM solvers, or a CPU or CUDA device."
+    "LDLBlockSparseSolver with the implicit complete pattern (no block_rows/block_edges, dense L storage) "
+    "is not supported on Metal devices yet; pass block_rows/block_edges, use the LLTB or LLTBRCM solvers, "
+    "or a CPU or CUDA device."
 )
 
 
@@ -641,7 +642,9 @@ class LDLBlockSparseSolver(DirectSolver):
             raise ValueError("LDLBlockSparseSolver supports int32 indices.")
         info = operator.info
         # The solver runs on the operator's device (set below), whatever ``device`` was given.
-        if is_metal(info.dim.device):
+        # On Metal only the block-sparse path runs: the dense path (DenseLDLStorage) passes a struct-field
+        # array to a func_native snippet, which Warp's Metal codegen rejects at launch.
+        if is_metal(info.dim.device) and self._block_rows is None and self._block_edges is None:
             raise NotImplementedError(LDL_METAL_UNSUPPORTED_MESSAGE)
         self._device = info.dim.device
         capacities = info.maxdim.numpy().tolist()
