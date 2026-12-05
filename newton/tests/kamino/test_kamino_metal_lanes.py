@@ -918,6 +918,21 @@ class TestKaminoMetalLanes(unittest.TestCase):
                 LDLBlockSparseSolver(
                     DenseLinearOperatorData(info=info, mat=matrix), ordering=ordering, device=self.metal
                 )
+        # The solver adopts the operator's device: no ``device`` (or another one) must not bypass the guard,
+        # and a CPU operator must still work while a Metal device is the default.
+        for device in (None, "cpu"):
+            with self.subTest(device=device), wp.ScopedDevice("cpu"):
+                with self.assertRaisesRegex(NotImplementedError, "LDLBlockSparseSolver is not supported on Metal"):
+                    LDLBlockSparseSolver(DenseLinearOperatorData(info=info, mat=matrix), device=device)
+        cpu_info = DenseSquareMultiLinearInfo()
+        cpu_info.finalize(dimensions=[6], dtype=wp.float32, device="cpu")
+        cpu_matrix = wp.array(np.eye(6, dtype=np.float32).reshape(1, 36), device="cpu")
+        with wp.ScopedDevice(self.metal):
+            solver = LDLBlockSparseSolver(DenseLinearOperatorData(info=cpu_info, mat=cpu_matrix))
+            solver.compute(cpu_matrix)
+            x = wp.ones(6, dtype=wp.float32, device="cpu")
+            solver.solve_inplace(x)
+        np.testing.assert_allclose(x.numpy(), 1.0)
 
     def test_rcm_blocked_cholesky_matches_cpu_bitwise(self):
         # Metal traverses the RCM graph in the CPU's order, and its factorize/solve kernels

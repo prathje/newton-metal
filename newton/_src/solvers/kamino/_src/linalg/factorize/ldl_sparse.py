@@ -639,9 +639,10 @@ class LDLBlockSparseSolver(DirectSolver):
             raise ValueError("LDLBlockSparseSolver supports float32 matrices.")
         if operator.info.itype != wp.int32:
             raise ValueError("LDLBlockSparseSolver supports int32 indices.")
-        if is_metal(self._device):
-            raise NotImplementedError(LDL_METAL_UNSUPPORTED_MESSAGE)
         info = operator.info
+        # The solver runs on the operator's device (set below), whatever ``device`` was given.
+        if is_metal(info.dim.device):
+            raise NotImplementedError(LDL_METAL_UNSUPPORTED_MESSAGE)
         self._device = info.dim.device
         capacities = info.maxdim.numpy().tolist()
         self._maxdim = max(capacities, default=0)
