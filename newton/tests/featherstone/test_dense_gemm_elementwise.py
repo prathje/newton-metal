@@ -75,7 +75,10 @@ def test_featherstone_dense_path_without_grad(test, device):
         for _ in range(3):
             solver.step(s0, s1, control, None, 1.0 / 600.0)
             s0, s1 = s1, s0
-        results.append((solver.H.numpy(), s0.joint_qd.numpy()))
+        # With gradients the step writes the system matrices into the output state (upstream's per-step
+        # ``state_aug``), without them into the solver's own buffers.
+        system = s0 if requires_grad else solver
+        results.append((system.H.numpy(), s0.joint_qd.numpy()))
     for got, expected in zip(results[0], results[1], strict=True):
         np.testing.assert_array_equal(got.view(np.int32), expected.view(np.int32))
 
