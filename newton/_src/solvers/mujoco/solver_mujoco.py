@@ -44,7 +44,13 @@ from ...sim.contacts import GENERATION_SENTINEL as _GENERATION_SENTINEL
 from ...sim.graph_coloring import color_graph, plot_graph
 from ...utils import topological_sort, tree_joint_mask
 from ...utils.benchmark import event_scope
-from ...utils.device import capture_while_budget, is_capturing, is_metal, supports_conditional_graphs
+from ...utils.device import (
+    capture_while_budget,
+    emulate_fp64_on_metal,
+    is_capturing,
+    is_metal,
+    supports_conditional_graphs,
+)
 from ...utils.import_utils import string_to_warp
 from ..coupled.interface import CouplingEndpointKind, CouplingInterface
 from ..solver import SolverBase
@@ -10648,6 +10654,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             device=self.model.device,
         )
 
+        # The eigendecomposition runs in float64 (software fp64 on Metal, which has none; exact like CPU).
+        emulate_fp64_on_metal(update_body_inertia_kernel.module, self.model.device)
         wp.launch(
             update_body_inertia_kernel,
             dim=(nworld, nbody),

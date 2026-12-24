@@ -46,6 +46,7 @@ from newton._src.solvers.mujoco.kernels import (
     update_body_inertia_kernel,
 )
 from newton._src.solvers.mujoco.utils import MJC_OBJ_BODY, MjcEqualityTargetKind
+from newton._src.utils.device import emulate_fp64_on_metal
 from newton.examples import get_asset
 from newton.solvers import SolverMuJoCo, mujoco
 from newton.tests.unittest_utils import (
@@ -7242,6 +7243,7 @@ class TestMuJoCoKernels(unittest.TestCase):
         mapping = wp.array([[0]], dtype=wp.int32)
         principal = wp.empty((1, 1), dtype=wp.vec3)
         quaternion = wp.empty((1, 1), dtype=wp.quat)
+        emulate_fp64_on_metal(update_body_inertia_kernel.module)
         wp.launch(
             update_body_inertia_kernel,
             dim=(1, 1),
