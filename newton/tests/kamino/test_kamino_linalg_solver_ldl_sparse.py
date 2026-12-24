@@ -16,6 +16,12 @@ from newton.tests.kamino import setup_test_output, setup_tests
 from newton.tests.unittest_utils import NewtonTestCase
 
 
+def _test_devices():
+    """CPU, the first CUDA device and the first Metal device."""
+    metal = [d for d in wp.get_devices() if getattr(d, "is_metal", False)]
+    return [wp.get_device("cpu"), *wp.get_cuda_devices()[:1], *metal[:1]]
+
+
 class TestLDLBlockSparseSolver(NewtonTestCase):
     def setUp(self):
         setup_test_output(self)
@@ -46,7 +52,7 @@ class TestLDLBlockSparseSolver(NewtonTestCase):
         """Refresh changing active dimensions and matrix sparsity under a fixed capacity."""
         rng = np.random.default_rng(312)
         capacity = 1537  # Reserved contact rows must not create cubic symbolic metadata.
-        for device, ordering in product([wp.get_device("cpu"), *wp.get_cuda_devices()[:1]], ("meca", "rcm")):
+        for device, ordering in product(_test_devices(), ("meca", "rcm")):
             with self.subTest(device=device, ordering=ordering):
                 info = DenseSquareMultiLinearInfo()
                 info.finalize([capacity], dtype=wp.float32, device=device)
@@ -124,7 +130,7 @@ class TestLDLBlockSparseSolver(NewtonTestCase):
                 a[np.ix_(rows[j], rows[i])] += block.T
             a += np.diag(np.sum(np.abs(a), axis=1) + 1.0)
             matrices.append(a)
-        for device, ordering in product([wp.get_device("cpu"), *wp.get_cuda_devices()[:1]], ("meca", "rcm")):
+        for device, ordering in product(_test_devices(), ("meca", "rcm")):
             with self.subTest(device=device, ordering=ordering):
                 info = DenseSquareMultiLinearInfo()
                 info.finalize([8, 4, 1], dtype=wp.float32, device=device)
@@ -246,7 +252,7 @@ class TestLDLBlockSparseSolver(NewtonTestCase):
         matrices = [(basis @ basis.T + np.eye(13)).astype(np.float32), np.eye(7, dtype=np.float32)]
         matrices[1][0, 0] = -1e-6
         rhs = rng.normal(size=(23, 3)).astype(np.float32)
-        for device, ordering in product([wp.get_device("cpu"), *wp.get_cuda_devices()[:1]], ("meca", "rcm")):
+        for device, ordering in product(_test_devices(), ("meca", "rcm")):
             with self.subTest(device=device, ordering=ordering):
                 info = DenseSquareMultiLinearInfo()
                 info.finalize([14, 9], dtype=wp.float32, device=device)
@@ -295,7 +301,7 @@ class TestLDLBlockSparseSolver(NewtonTestCase):
 
     def test_sparse_storage_and_pivot_retry(self):
         """Keep chain storage sparse and retry only the failing world's factors."""
-        for device, ordering in product([wp.get_device("cpu"), *wp.get_cuda_devices()[:1]], ("meca", "rcm")):
+        for device, ordering in product(_test_devices(), ("meca", "rcm")):
             with self.subTest(device=device, ordering=ordering):
                 groups = [[list(range(i, i + 6)) for i in range(0, 96, 6)]] * 2
                 edges = [[(i, i + 1) for i in range(15)]] * 2

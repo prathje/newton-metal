@@ -904,26 +904,38 @@ class TestKaminoMetalLanes(unittest.TestCase):
         with self.assertRaisesRegex(NotImplementedError, "LOX dynamics solver is not supported on Metal"):
             SolverKamino(model, SolverKamino.Config(dynamics_solver="lox", use_collision_detector=False))
 
-    def test_ldl_solver_rejected_on_metal(self):
-        # The dense path of the LDL (implicit complete pattern, no block_rows/block_edges) passes a
-        # struct-field array to a func_native snippet, which Warp rejects on Metal: construction must fail
-        # loudly for both orderings. The block-sparse path is supported (see the CPU comparison below).
+    def test_dense_ldl_solver_on_metal(self):
+        # Implicit complete pattern (no block_rows/block_edges): one matrix view per world handed to native
+        # snippets. Compare worlds of different sizes with the CPU.
         from newton._src.solvers.kamino._src.linalg.factorize.ldl_sparse import LDLBlockSparseSolver  # noqa: PLC0415
 
-        info = DenseSquareMultiLinearInfo()
-        info.finalize(dimensions=[6], dtype=wp.float32, device=self.metal)
-        matrix = wp.zeros(info.matrix_shape, dtype=wp.float32, device=self.metal)
+        rng = np.random.default_rng(16)
+        dims = [5, 1, 33, 64, 17]
         for ordering in ("meca", "rcm"):
-            with self.assertRaisesRegex(NotImplementedError, "LDLBlockSparseSolver with the implicit complete"):
-                LDLBlockSparseSolver(
-                    DenseLinearOperatorData(info=info, mat=matrix), ordering=ordering, device=self.metal
-                )
-        # The solver adopts the operator's device: no ``device`` (or another one) must not bypass the guard,
-        # and a CPU operator must still work while a Metal device is the default.
-        for device in (None, "cpu"):
-            with self.subTest(device=device), wp.ScopedDevice("cpu"):
-                with self.assertRaisesRegex(NotImplementedError, "LDLBlockSparseSolver with the implicit complete"):
-                    LDLBlockSparseSolver(DenseLinearOperatorData(info=info, mat=matrix), device=device)
+            # The solver adopts the operator's device: no ``device`` (or another one) must not matter.
+            for device in (self.metal, None, "cpu"):
+                with self.subTest(ordering=ordering, device=device):
+                    info = DenseSquareMultiLinearInfo()
+                    info.finalize(dimensions=dims, dtype=wp.float32, device=self.metal)
+                    flat = np.zeros(info.matrix_shape, dtype=np.float32)
+                    matrices, rhs = [], rng.normal(size=sum(dims)).astype(np.float32)
+                    for world, n in enumerate(dims):
+                        a = rng.normal(size=(n, n))
+                        matrices.append((a @ a.T + n * np.eye(n)).astype(np.float32))
+                        flat[world, : n * n] = matrices[-1].ravel()
+                    matrix = wp.array(flat, device=self.metal)
+                    solver = LDLBlockSparseSolver(
+                        DenseLinearOperatorData(info=info, mat=matrix), ordering=ordering, device=device
+                    )
+                    solver.compute(matrix)
+                    x = wp.array(rhs, device=self.metal)
+                    solver.solve_inplace(x)
+                    offset = 0
+                    for a, n in zip(matrices, dims, strict=True):
+                        expected = np.linalg.solve(a.astype(np.float64), rhs[offset : offset + n])
+                        np.testing.assert_allclose(x.numpy()[offset : offset + n], expected, rtol=0.0, atol=1.0e-5)
+                        offset += n
+        # A CPU operator must still work while a Metal device is the default.
         cpu_info = DenseSquareMultiLinearInfo()
         cpu_info.finalize(dimensions=[6], dtype=wp.float32, device="cpu")
         cpu_matrix = wp.array(np.eye(6, dtype=np.float32).reshape(1, 36), device="cpu")

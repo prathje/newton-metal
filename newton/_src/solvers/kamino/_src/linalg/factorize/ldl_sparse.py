@@ -17,7 +17,6 @@ from typing import Literal
 import numpy as np
 import warp as wp
 
-from ......utils.device import is_metal
 from ..core import DenseLinearOperatorData, DenseSquareMultiLinearInfo
 from ..linear import DirectSolver
 from .ldl_dense import DenseLDLStorage, rhs_array_type
@@ -49,13 +48,6 @@ _Rhs = wp.array[wp.float32] | wp.array2d[wp.float32]
 ###
 # Functions
 ###
-
-
-LDL_METAL_UNSUPPORTED_MESSAGE = (
-    "LDLBlockSparseSolver with the implicit complete pattern (no block_rows/block_edges, dense L storage) "
-    "is not supported on Metal devices yet; pass block_rows/block_edges, use the LLTB or LLTBRCM solvers, "
-    "or a CPU or CUDA device."
-)
 
 
 def _rcm_ordering(graph):
@@ -641,11 +633,7 @@ class LDLBlockSparseSolver(DirectSolver):
         if operator.info.itype != wp.int32:
             raise ValueError("LDLBlockSparseSolver supports int32 indices.")
         info = operator.info
-        # The solver runs on the operator's device (set below), whatever ``device`` was given.
-        # On Metal only the block-sparse path runs: the dense path (DenseLDLStorage) passes a struct-field
-        # array to a func_native snippet, which Warp's Metal codegen rejects at launch.
-        if is_metal(info.dim.device) and self._block_rows is None and self._block_edges is None:
-            raise NotImplementedError(LDL_METAL_UNSUPPORTED_MESSAGE)
+        # The solver runs on the operator's device, whatever ``device`` was given.
         self._device = info.dim.device
         capacities = info.maxdim.numpy().tolist()
         self._maxdim = max(capacities, default=0)
