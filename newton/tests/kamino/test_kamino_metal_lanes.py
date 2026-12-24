@@ -622,6 +622,72 @@ class TestKaminoMetalLanes(unittest.TestCase):
         np.testing.assert_array_equal(metal[3], cpu[3])
         np.testing.assert_allclose(metal[4], cpu[4], rtol=1e-3, atol=1e-6)
 
+    def test_redundant_row_check_matches_cpu(self):
+        """The Metal check kernel (linalg/redundancy_metal.py) detects the rows, takes the decisions and estimates
+        the eigenvalues of the CPU kernels: blocks within and across tiles, without redundant rows, with all but
+        one row redundant, empty blocks, single worlds and batches, and rows dropped or kept by mistake."""
+        from newton._src.solvers.kamino._src.linalg import RedundantRowShift  # noqa: PLC0415
+        from newton.tests.kamino.test_kamino_linalg_redundancy import RedundantProblem  # noqa: PLC0415
+
+        rng = np.random.default_rng(3)
+        batch = [int(r) for r in rng.integers(1, 70, size=40)]
+        # The rows and the redundant rows of the block of each world
+        cases = {
+            "single row": ([1], [0]),
+            "tile boundaries": ([31, 32, 33, 63, 64, 65, 96, 97], [0, 3, 1, 5, 0, 2, 8, 1]),
+            "no redundant rows": ([7, 40, 100], [0, 0, 0]),
+            "all rows but one redundant": ([2, 12, 33, 70], [1, 11, 32, 69]),
+            "empty blocks": ([0, 20, 0, 45, 0], [0, 4, 0, 0, 0]),
+            "large block": ([180], [12]),
+            "batch": (batch, [r // 4 if w % 3 else 0 for w, r in enumerate(batch)]),
+        }
+        for name, (num_rows, num_redundant) in cases.items():
+            worlds = len(num_rows)
+            offsets = [w % 4 for w in range(worlds)]
+            # The checks of the valid rows, of a dropped independent row and of a kept redundant row
+            results = {}
+            for device in ("cpu", self.metal):
+                problem = RedundantProblem(
+                    dims=[r + o + 2 for r, o in zip(num_rows, offsets, strict=True)],
+                    offsets=offsets,
+                    num_rows=num_rows,
+                    num_redundant=num_redundant,
+                    device=device,
+                )
+                shift = RedundantRowShift(worlds, problem.max_rows, threshold=1e-5, check=True, device=device)
+
+                def check(flags, problem=problem, shift=shift):
+                    # The content of the scratch does not matter
+                    shift._factor.fill_(np.nan)
+                    problem.D.assign(problem.D_in)
+                    shift.shifted.assign(flags)
+                    shift.load(problem.dim, problem.row_offset, problem.rows, problem.D)
+                    shift.check()
+                    return shift.pivot_rows.numpy().copy(), shift._eigenvalue.numpy().copy()
+
+                # Worlds that were never eliminated fail the check
+                never = check(np.zeros_like(shift.shifted.numpy()))
+                np.testing.assert_array_equal(never[0], num_rows)
+                problem.detect(shift)
+                flags = shift.shifted.numpy().copy()
+                dropped, kept = flags.copy(), flags.copy()
+                for w, rows in enumerate(num_rows):
+                    if np.any(flags[w, :rows] == 0):
+                        dropped[w, np.flatnonzero(flags[w, :rows] == 0)[0]] = 1
+                    if np.any(flags[w, :rows]):
+                        kept[w, np.flatnonzero(flags[w, :rows])[0]] = 0
+                results[str(device)] = (flags, check(flags), check(dropped), check(kept))
+            cpu, metal = results["cpu"], results[str(self.metal)]
+            with self.subTest(case=name):
+                np.testing.assert_array_equal(cpu[0].sum(axis=1), num_redundant)
+                np.testing.assert_array_equal(metal[0], cpu[0])
+                np.testing.assert_array_equal(cpu[1][0], np.zeros(worlds))
+                for state, expected, actual in zip(("valid", "dropped", "kept"), cpu[1:], metal[1:], strict=True):
+                    np.testing.assert_array_equal(actual[0], expected[0], err_msg=state)
+                    np.testing.assert_allclose(actual[1], expected[1], rtol=1e-3, atol=1e-6, err_msg=state)
+                # Every block with a mistake fails the check, and the others pass it
+                np.testing.assert_array_equal(cpu[3][0] > 0, np.array(num_redundant) > 0)
+
     def test_fused_padmm_unsupported_configs_use_kernel_loop(self):
         """Per-world iteration budgets and info collection keep the per-kernel loop."""
         test = TestSetup(builder_fn=_padmm_builder, max_world_contacts=64, device=self.metal)
