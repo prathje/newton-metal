@@ -849,18 +849,6 @@ class RedundantRowShift:
                 self._factor_kernel = make_llt_blocked_rcm_parallel_factorize_kernels(_FACTOR_BLOCK_SIZE)
             else:
                 self._factor_kernel = make_llt_blocked_rcm_factorize_kernel(_FACTOR_BLOCK_SIZE)
-            self._metal_fill_in_masks = None
-            if is_metal(device):
-                # The tile kernels build their views from row views of the storage, which Warp's
-                # Metal backend cannot pass to native snippets: use the tile-free Metal factorization
-                # and symbolic fill-in (as LLTBlockedRCMSolver does) and the Metal check kernel.
-                from .factorize import llt_blocked_rcm_metal as _metal  # noqa: PLC0415
-
-                self._factor_kernel = _metal.factorize_kernel(_FACTOR_BLOCK_SIZE, _metal.METAL_FACTORIZE_BLOCK_DIM)
-                self._fill_in_kernel = _metal.symbolic_fill_in_kernel(self._max_tiles)
-                self._metal_fill_in_masks = wp.zeros(
-                    num_worlds * _metal.symbolic_fill_in_words(self._max_tiles), dtype=wp.uint32, device=device
-                )
             padded = ((rows + _CHECK_TILE - 1) // _CHECK_TILE) * _CHECK_TILE
             self._rhs = wp.zeros((num_worlds, padded, 1), dtype=wp.float32, device=device)
             self._iterate = wp.zeros((num_worlds, padded), dtype=wp.float32, device=device)
@@ -1064,20 +1052,54 @@ class RedundantRowShift:
         device = self._factor.device
 
         # Order the rows of the blocks by reverse Cuthill-McKee, if not done yet
-        wp.launch(
-            _copy_unordered_block,
-            dim=(self.num_worlds, rows, rows),
-            inputs=[
-                *self._source[:2],
-                self._num_rows,
-                self._source[2],
-                self._ordering_scratch["permutation_valid"],
-                self._ordering_scratch["permutation_dim"],
-            ],
-            outputs=[self._ordering_dims, self._factor],
-            device=device,
-        )
-        self._reorder()
+        # NOTE: The worlds failing a check were ordered by it, so on Metal, where the launches of a valid ordering
+        # are not free, the second check of `detect` skips them
+        metal = is_metal(device)
+        if not metal or selected is not self.pivot_rows:
+            wp.launch(
+                _copy_unordered_block,
+                dim=(self.num_worlds, rows, rows),
+                inputs=[
+                    *self._source[:2],
+                    self._num_rows,
+                    self._source[2],
+                    self._ordering_scratch["permutation_valid"],
+                    self._ordering_scratch["permutation_dim"],
+                ],
+                outputs=[self._ordering_dims, self._factor],
+                device=device,
+            )
+            self._reorder()
+
+        if metal:
+            # Warp's Metal backend cannot build the views of the tile kernels, and runs these with one
+            # thread per world: one Metal kernel orders, factorizes and checks the blocks
+            from .redundancy_metal import check_blocks_metal  # noqa: PLC0415
+
+            check_blocks_metal(
+                num_worlds=self.num_worlds,
+                num_rows=self._num_rows,
+                selected=selected,
+                initialized=self._initialized,
+                shifted=self.shifted,
+                ordering=self._ordering,
+                ld=self._source[0],
+                row_offset=self._source[1],
+                A=self._source[2],
+                diagonal=self._diagonal,
+                reference=self._reference,
+                threshold=self.threshold,
+                factor_dim=self._factor_dim,
+                num_kept=self._num_kept,
+                order=self._order,
+                tile_pattern=self._tile_pattern,
+                L=self._factor,
+                X=self._rhs,
+                V=self._iterate,
+                pivot_rows=pivot_rows,
+                eigenvalue=eigenvalue,
+            )
+            return
 
         # Copy the shifted blocks with the shifted rows last, and their tile pattern
         wp.launch(
@@ -1106,30 +1128,15 @@ class RedundantRowShift:
         )
 
         # Factorize the shifted blocks
-        metal = self._metal_fill_in_masks is not None
-        if metal:
-            from .factorize import llt_blocked_rcm_metal as _metal  # noqa: PLC0415
-
-            _metal.launch_symbolic_fill_in(
-                self._fill_in_kernel,
-                self._factor_dim,
-                self._tile_offset,
-                _FACTOR_BLOCK_SIZE,
-                self._tile_pattern,
-                self._metal_fill_in_masks,
-                self.num_worlds,
-                device,
-            )
-        else:
-            llt_blocked_rcm_symbolic_fill_in(
-                kernel=self._fill_in_kernel,
-                dim=self._factor_dim,
-                tpo=self._tile_offset,
-                block_size=_FACTOR_BLOCK_SIZE,
-                tile_pattern=self._tile_pattern,
-                num_blocks=self.num_worlds,
-                device=device,
-            )
+        llt_blocked_rcm_symbolic_fill_in(
+            kernel=self._fill_in_kernel,
+            dim=self._factor_dim,
+            tpo=self._tile_offset,
+            block_size=_FACTOR_BLOCK_SIZE,
+            tile_pattern=self._tile_pattern,
+            num_blocks=self.num_worlds,
+            device=device,
+        )
         factor_args = {
             "dim": self._factor_dim,
             "tpo": self._tile_offset,
@@ -1137,7 +1144,7 @@ class RedundantRowShift:
             "tile_pattern": self._tile_pattern,
             "L": self._factor,
             "num_blocks": self.num_worlds,
-            "block_dim": _metal.METAL_FACTORIZE_BLOCK_DIM if metal else _FACTOR_BLOCK_DIM,
+            "block_dim": _FACTOR_BLOCK_DIM,
             "device": device,
         }
         if self._parallel_factor:
@@ -1146,23 +1153,15 @@ class RedundantRowShift:
             llt_blocked_rcm_factorize(kernel=self._factor_kernel, **factor_args)
 
         # Check the shifted rows from the factors
-        if metal:
-            from .redundancy_metal import make_check_kernel_metal  # noqa: PLC0415
-
-            check_kernel = make_check_kernel_metal()
-            factor_inputs = [self._factor.flatten(), self._factor.strides[0] // 4]
-        else:
-            check_kernel = _make_check_kernel()
-            factor_inputs = [self._factor]
         wp.launch_tiled(
-            check_kernel,
+            _make_check_kernel(),
             dim=self.num_worlds,
             inputs=[
                 self._num_rows,
                 self._factor_dim,
                 self._num_kept,
                 self._order,
-                *factor_inputs,
+                self._factor,
                 self._diagonal,
                 self._reference,
                 wp.float32(self.threshold),
