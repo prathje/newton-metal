@@ -20,6 +20,10 @@ ascending, one subtraction per tile, sums over the rows ascending), and skips th
 zero in the pattern of the factor. Its factors, decisions and eigenvalues are the same bits as those
 of the tile-free factorization (:mod:`.factorize.llt_blocked_rcm_metal`) and the tile check kernel.
 
+One case differs from the CPU: a kept row that depends exactly on the others can leave a zero on the diagonal of
+the factor. The tile solves of Warp's CPU backend skip the division by a zero diagonal, so the CPU estimates a
+finite eigenvalue and can pass the dependent rows. The division here gives an infinity or a NaN, which fails the check.
+
 The kernel is MSL source dispatched through Warp's Metal dispatcher, so it is recorded into captured
 graphs like any Warp launch. Nothing here runs on CPU or CUDA.
 """
@@ -496,34 +500,42 @@ _PSO_CACHE: dict = {}
 
 
 def _pso(tg: int):
+    """Return the pipeline for at most ``tg`` threads per world, and its number of threads per world."""
     from warp._src.metal_dispatch import get_dispatcher  # noqa: PLC0415
 
     from . import redundancy as r  # noqa: PLC0415
 
-    pso = _PSO_CACHE.get(tg)
-    if pso is None:
-        if r._FACTOR_BLOCK_SIZE != 32 or r._CHECK_TILE != 32:
-            raise ValueError("The Metal redundancy check requires tiles of 32 rows.")
-        defines = {
-            "TG": tg,
-            "EPS_BITS": f"{struct.unpack('<I', struct.pack('<f', float(FLOAT32_EPS)))[0]}u",
-            "ITERATIONS": int(r._CHECK_ITERATIONS),
-            "SEED": int(r._ITERATE_SEED),
-            "SHIFTED_ROW_MARGIN": f"{float(r._SHIFTED_ROW_MARGIN)!r}f",
-            "REFERENCE_MARGIN": f"{float(r._REFERENCE_MARGIN)!r}f",
-        }
-        source = _CHECK_MSL
-        for name, code in _tile_code().items():
-            source = source.replace(f"@{name}@", code)
-        source = "".join(f"#define {k} {v}\n" for k, v in defines.items()) + source
-        pso = get_dispatcher().compile(source, "kamino_check_redundant_rows")
-        if int(pso.maxTotalThreadsPerThreadgroup()) < tg:
-            raise RuntimeError(
-                f"Kamino redundancy check: the kernel allows at most {int(pso.maxTotalThreadsPerThreadgroup())} "
-                f"threads per threadgroup on this GPU, the launch needs {tg}"
-            )
-        _PSO_CACHE[tg] = pso
-    return pso
+    cached = _PSO_CACHE.get(tg)
+    if cached is not None:
+        return cached
+    if r._FACTOR_BLOCK_SIZE != 32 or r._CHECK_TILE != 32:
+        raise ValueError("The Metal redundancy check requires tiles of 32 rows.")
+    defines = {
+        "EPS_BITS": f"{struct.unpack('<I', struct.pack('<f', float(FLOAT32_EPS)))[0]}u",
+        "ITERATIONS": int(r._CHECK_ITERATIONS),
+        "SEED": int(r._ITERATE_SEED),
+        "SHIFTED_ROW_MARGIN": f"{float(r._SHIFTED_ROW_MARGIN)!r}f",
+        "REFERENCE_MARGIN": f"{float(r._REFERENCE_MARGIN)!r}f",
+    }
+    source = _CHECK_MSL
+    for name, code in _tile_code().items():
+        source = source.replace(f"@{name}@", code)
+    source = "".join(f"#define {k} {v}\n" for k, v in defines.items()) + source
+
+    # The results do not depend on the number of threads: use fewer on GPUs whose limit for this kernel is lower
+    threads = tg
+    while True:
+        pso = get_dispatcher().compile(f"#define TG {threads}\n{source}", "kamino_check_redundant_rows")
+        limit, width = int(pso.maxTotalThreadsPerThreadgroup()), int(pso.threadExecutionWidth())
+        if width != 32:
+            raise RuntimeError(f"Kamino redundancy check: the kernel needs SIMD groups of 32 threads, got {width}")
+        if threads <= limit:
+            break
+        if threads <= 32:
+            raise RuntimeError(f"Kamino redundancy check: the kernel allows at most {limit} threads per threadgroup")
+        threads //= 2
+    _PSO_CACHE[tg] = (pso, threads)
+    return pso, threads
 
 
 def check_blocks_metal(
@@ -561,9 +573,16 @@ def check_blocks_metal(
     for array in (shifted, diagonal, order, L, X, V):
         if not array.is_contiguous:
             raise ValueError("Kamino redundancy check: expected contiguous arrays.")
+    # The kernel indexes these without a stride
+    for array in (num_rows, selected, initialized, ordering, ld, row_offset, reference):
+        if array.ndim != 1 or not array.is_contiguous:
+            raise ValueError(
+                f"Kamino redundancy check: expected contiguous 1-D arrays, got shape {array.shape} "
+                f"with strides {array.strides}."
+            )
     # Like the wide factorization: more threads per world while there are fewer worlds than GPU cores. The blocks
     # of a single tile only have work for a few SIMD groups.
-    tg = 128 if order.shape[1] <= 32 else (512 if num_worlds <= 32 else 256)
+    pso, tg = _pso(128 if order.shape[1] <= 32 else (512 if num_worlds <= 32 else 256))
     strides = struct.pack(
         "<9i",
         shifted.strides[0] // 4,
@@ -580,7 +599,7 @@ def check_blocks_metal(
     scratch = [factor_dim, num_kept, order, tile_pattern, L, X, V]
     outputs = [pivot_rows, eigenvalue]
     get_dispatcher().dispatch(
-        _pso(tg),
+        pso,
         [*(_slice(a) for a in inputs + scratch + outputs), (strides, len(strides)), (struct.pack("<f", threshold), 4)],
         (tg * num_worlds, 1, 1),
         (tg, 1, 1),

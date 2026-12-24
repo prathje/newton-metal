@@ -688,6 +688,106 @@ class TestKaminoMetalLanes(unittest.TestCase):
                 # Every block with a mistake fails the check, and the others pass it
                 np.testing.assert_array_equal(cpu[3][0] > 0, np.array(num_redundant) > 0)
 
+    def test_redundant_row_check_orders_blocks_loaded_with_pivot_rows(self):
+        """The second check of `detect` skips the ordering launches on Metal, but not if no check ran before it:
+        with `pivot_rows` itself as the number of rows, the rows were ordered from the zeros of the new ordering."""
+        from newton._src.solvers.kamino._src.linalg import RedundantRowShift  # noqa: PLC0415
+        from newton.tests.kamino.test_kamino_linalg_redundancy import RedundantProblem  # noqa: PLC0415
+
+        results = {}
+        for device in ("cpu", self.metal):
+            problem = RedundantProblem([24, 42, 36], [2, 0, 1], [20, 40, 33], [3, 6, 2], device=device)
+            shift = RedundantRowShift(3, problem.max_rows, threshold=1e-5, check=True, device=device)
+            shift.pivot_rows.assign(problem.rows)
+            shift.load(problem.dim, problem.row_offset, shift.pivot_rows, problem.D)
+            shift.detect()
+            for w, rows in enumerate(problem.num_rows):
+                np.testing.assert_array_equal(np.sort(shift._order.numpy()[w, :rows]), np.arange(rows))
+            results[str(device)] = (shift._recheck_rows.numpy().copy(), shift._reference.numpy().copy())
+        cpu, metal = results["cpu"], results[str(self.metal)]
+        np.testing.assert_array_equal(cpu[0], 0)
+        np.testing.assert_array_equal(metal[0], cpu[0])
+        np.testing.assert_allclose(metal[1], cpu[1], rtol=1e-3)
+
+    def test_redundant_row_check_rejects_strided_inputs(self):
+        """The Metal check kernel indexes the arrays of one entry per world without a stride: strided views raise
+        instead of reading the entries of other worlds."""
+        from newton._src.solvers.kamino._src.linalg import RedundantRowShift  # noqa: PLC0415
+        from newton.tests.kamino.test_kamino_linalg_redundancy import RedundantProblem  # noqa: PLC0415
+
+        problem = RedundantProblem([24, 42, 36], [2, 0, 1], [20, 40, 33], [3, 6, 2], device=self.metal)
+        shift = RedundantRowShift(3, problem.max_rows, threshold=1e-5, check=True, device=self.metal)
+        arrays = [problem.dim, problem.row_offset, problem.rows]
+        for i, array in enumerate(arrays):
+            strided = wp.array(np.stack([array.numpy(), np.full(3, 99)], axis=1), dtype=wp.int32, device=self.metal)
+            args = [*arrays[:i], strided[:, 0], *arrays[i + 1 :]]
+            with self.subTest(argument=i):
+                shift.load(*args, problem.D)
+                with self.assertRaisesRegex(ValueError, "contiguous"):
+                    shift.check()
+
+    def test_redundant_row_check_fails_exactly_dependent_rows(self):
+        """A kept row that depends exactly on the others leaves a zero on the diagonal of the factor. The Metal check
+        fails there, also with the zero in an inner tile (the CPU tile solves skip the division by the zero, and can
+        pass the rows)."""
+        from newton._src.solvers.kamino._src.linalg import RedundantRowShift  # noqa: PLC0415
+
+        for rows, pair in ((2, (0, 1)), (40, (3, 9)), (70, (0, 69)), (100, (40, 41))):
+            # Two equal rows, on a diagonal where the rounding cancels its regularization
+            D = 2.75 * np.eye(rows, dtype=np.float32)
+            D[pair[0], pair[1]] = D[pair[1], pair[0]] = 2.75
+            shift = RedundantRowShift(1, rows, threshold=1e-5, check=True, device=self.metal)
+            dim = wp.array([rows], dtype=wp.int32, device=self.metal)
+            offset = wp.zeros(1, dtype=wp.int32, device=self.metal)
+            shift.load(dim, offset, dim, wp.array(D.reshape(1, -1), dtype=wp.float32, device=self.metal))
+            shift._initialized.fill_(1)
+            shift.check()
+            with self.subTest(rows=rows):
+                factor = shift._factor.numpy().reshape(rows, rows)
+                self.assertEqual(np.count_nonzero(np.diag(factor) == 0.0), 1)
+                self.assertEqual(int(shift.pivot_rows.numpy()[0]), rows)
+
+    def test_redundant_row_check_does_not_depend_on_threads(self):
+        """The Metal check kernel runs with fewer threads where the GPU allows fewer for it, with the same results."""
+        from warp._src.metal_dispatch import get_dispatcher  # noqa: PLC0415
+
+        from newton._src.solvers.kamino._src.linalg import RedundantRowShift, redundancy_metal  # noqa: PLC0415
+        from newton.tests.kamino.test_kamino_linalg_redundancy import RedundantProblem  # noqa: PLC0415
+
+        dispatcher = get_dispatcher()
+        compile_pso = dispatcher.compile
+        results = []
+        for limit in (1024, 300, 200, 100, 32):
+
+            def compile_limited(source, entry_point, limit=limit, **kwargs):
+                pso = compile_pso(source, entry_point, **kwargs)
+                if entry_point != "kamino_check_redundant_rows":
+                    return pso
+                threads = int(source.split("#define TG ")[1].split("\n")[0])
+                if threads <= limit:
+                    return pso
+                return mock.Mock(
+                    **{"maxTotalThreadsPerThreadgroup.return_value": limit, "threadExecutionWidth.return_value": 32}
+                )
+
+            problem = RedundantProblem([24, 42, 120], [2, 0, 1], [20, 40, 100], [3, 6, 9], device=self.metal)
+            shift = RedundantRowShift(3, problem.max_rows, threshold=1e-5, check=True, device=self.metal)
+            with (
+                mock.patch.dict(redundancy_metal._PSO_CACHE, clear=True),
+                mock.patch.object(dispatcher, "compile", compile_limited),
+            ):
+                problem.detect(shift)
+                self.assertLessEqual(redundancy_metal._PSO_CACHE[512][1], limit)
+                problem.detect(shift, reuse=True)
+            results.append(
+                (shift.pivot_rows.numpy().copy(), shift._eigenvalue.numpy().copy(), shift._reference.numpy().copy())
+            )
+        np.testing.assert_array_equal(results[0][0], 0)
+        self.assertTrue(np.all(results[0][2] > 0.0))
+        for other in results[1:]:
+            for expected, actual in zip(results[0], other, strict=True):
+                np.testing.assert_array_equal(actual, expected)
+
     def test_fused_padmm_unsupported_configs_use_kernel_loop(self):
         """Per-world iteration budgets and info collection keep the per-kernel loop."""
         test = TestSetup(builder_fn=_padmm_builder, max_world_contacts=64, device=self.metal)

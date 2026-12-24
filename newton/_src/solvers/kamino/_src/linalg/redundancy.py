@@ -1053,9 +1053,10 @@ class RedundantRowShift:
 
         # Order the rows of the blocks by reverse Cuthill-McKee, if not done yet
         # NOTE: The worlds failing a check were ordered by it, so on Metal, where the launches of a valid ordering
-        # are not free, the second check of `detect` skips them
+        # are not free, the second check of `detect` skips them. Blocks loaded with `pivot_rows` as their number of
+        # rows were not checked before.
         metal = is_metal(device)
-        if not metal or selected is not self.pivot_rows:
+        if not metal or selected is not self.pivot_rows or selected is self._num_rows:
             wp.launch(
                 _copy_unordered_block,
                 dim=(self.num_worlds, rows, rows),
