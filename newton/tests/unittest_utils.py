@@ -880,12 +880,11 @@ def find_nonfinite_members(obj: Any | None) -> list[str]:
 
 @contextlib.contextmanager
 def _kamino_metal_unsupported_as_skip():
-    """Turn the Metal guards of Kamino's LOX solver and the LDL dense path into :class:`unittest.SkipTest`.
+    """Turn the Metal guard of Kamino's LOX solver into :class:`unittest.SkipTest`.
 
     Only those exact NotImplementedError messages are converted, at the method that raises them,
     so a ``subTest`` that constructs such a backend is skipped and the others still run.
     """
-    from newton._src.solvers.kamino._src.linalg.factorize import ldl_sparse  # noqa: PLC0415
     from newton._src.solvers.kamino._src.solvers.lox import solver as lox_solver  # noqa: PLC0415
 
     def wrap(owner, name, message):
@@ -902,10 +901,7 @@ def _kamino_metal_unsupported_as_skip():
 
         return mock.patch.object(owner, name, method)
 
-    with (
-        wrap(lox_solver.LOXSolver, "finalize", lox_solver.LOX_METAL_UNSUPPORTED_MESSAGE),
-        wrap(ldl_sparse.LDLBlockSparseSolver, "_allocate_impl", ldl_sparse.LDL_METAL_UNSUPPORTED_MESSAGE),
-    ):
+    with wrap(lox_solver.LOXSolver, "finalize", lox_solver.LOX_METAL_UNSUPPORTED_MESSAGE):
         yield
 
 
